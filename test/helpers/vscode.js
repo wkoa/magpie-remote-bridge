@@ -35,14 +35,17 @@ function fixture(options = {}) {
     env: { openExternal: async uri => { external.push(uri); return true; }, remoteName: Object.hasOwn(options, 'remoteName') ? options.remoteName : 'ssh-remote', clipboard: { writeText: async text => clipboard.push(text) } },
     workspace: {
       isTrusted: options.trusted ?? true,
-      workspaceFolders: [{ uri: { scheme: 'vscode-remote', authority: options.authority || 'ssh-remote+my-server', path: '/remote/project' } }],
+      workspaceFolders: Object.hasOwn(options, 'workspaceFolders') ? options.workspaceFolders : [{ uri: { scheme: 'vscode-remote', authority: options.authority || 'ssh-remote+my-server', path: '/remote/project' } }],
       getConfiguration: () => ({ get: (key, fallback) => values[key] === undefined ? fallback : values[key], update: async (key, value) => { values[key] = value; } }),
       onDidChangeConfiguration: fn => { listeners.configuration = fn; return disposable; },
       onDidChangeWorkspaceFolders: fn => { listeners.folders = fn; return disposable; }
     },
     commands: {
       registerCommand(name, fn) { commands.set(name, fn); return disposable; },
-      executeCommand: async (...args) => executions.push(args)
+      executeCommand: async (...args) => {
+        executions.push(args);
+        return options.executeCommand?.(...args);
+      }
     },
     extensions: { getExtension: () => options.legacy ? {} : undefined },
     window: {
@@ -80,13 +83,22 @@ function fixture(options = {}) {
     stop() { this.stopped = true; }
   }
   class FakeSidebar {
-    constructor(session, opts) { this.session = session; this.options = opts; this.version = 'fixture-codex'; sidebars.push(this); }
+    constructor(session, opts) { this.session = session; this.options = opts; this.owner = 'a'.repeat(32); this.version = 'fixture-codex'; sidebars.push(this); }
     async enable(tunnel, model) {
       this.model = model;
       if (options.sidebarEnable) await options.sidebarEnable(this, tunnel, model);
+      this.applied = true;
     }
+    async verify(tunnel) { if (options.sidebarVerify) await options.sidebarVerify(this, tunnel); }
     async reconnect(tunnel) { if (options.sidebarReconnect) await options.sidebarReconnect(this, tunnel); }
     async close() { this.closed = true; }
+    async restore(tunnel) {
+      await this.close();
+      if (this.applied) {
+        await tunnel.codex({ operation: 'restore', owner: this.owner });
+        this.applied = false;
+      }
+    }
   }
   activate(context, {
     vscode, readFile: options.readFile || (async () => options.sshConfig || ''),
@@ -103,7 +115,7 @@ function fixture(options = {}) {
   return {
     run: name => commands.get(`magpieBridge.${name}`)(), commands, terminals, tunnels, proxies, sidebars, errors, logs,
     context, state, picks, inputs, infos, warnings, values, status, secrets, clipboard, notifications, executions, external,
-    listeners, vscode, progressMessages, dispose: () => { for (const item of context.subscriptions) item.dispose(); }
+    listeners, vscode, progressMessages, dispose: async () => { for (const item of context.subscriptions) await item.dispose(); }
   };
 }
 

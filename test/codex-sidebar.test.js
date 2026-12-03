@@ -46,6 +46,8 @@ test('credential broker withholds credentials during reconnect and closes stalle
   const broker = await startCredentialBroker('synthetic-capability', { available: () => available });
   t.after(() => broker.close());
   assert.equal((await get(broker.socketPath)).status, 503);
+  const health = await get(broker.socketPath, '/health');
+  assert.equal(health.status, 204); assert.equal(health.body, '');
   available = true; assert.equal((await get(broker.socketPath)).status, 200);
   const stalled = net.createConnection(broker.socketPath);
   await new Promise((resolve, reject) => { stalled.once('connect', resolve); stalled.once('error', reject); });
@@ -93,11 +95,11 @@ test('sidebar enables through a private forward and writes only non-secret provi
   const a = f.sidebar.enable(f.tunnel, 'vendor/model');
   assert.equal(f.sidebar.enable(f.tunnel, 'vendor/model'), a);
   assert.deepEqual(await a, { version: 'test-codex' });
-  assert.deepEqual(f.calls.map(call => call.request.operation), ['prepare', 'apply']);
+  assert.deepEqual(f.calls.map(call => call.request.operation), ['prepare', 'verify', 'apply']);
   assert.ok(!JSON.stringify(f.calls).includes('private-capability'));
-  assert.equal(f.calls[1].request.remotePort, 13425);
-  assert.equal(f.calls[1].request.model, 'vendor/model');
-  assert.match(f.calls[1].request.owner, /^[a-f0-9]{32}$/);
+  assert.equal(f.calls[2].request.remotePort, 13425);
+  assert.equal(f.calls[2].request.model, 'vendor/model');
+  assert.match(f.calls[2].request.owner, /^[a-f0-9]{32}$/);
   assert.equal(f.forwards[0].remote, '/tmp/mpb-ide-test/credentials.sock');
   assert.equal(f.available(), true);
   f.session.ready = false; assert.equal(f.available(), false);
@@ -131,6 +133,36 @@ test('disconnect during prepare cannot create a credential forward or apply conf
   assert.equal(f.forwards.length, 0); assert.equal(f.calls.length, 1); assert.equal(f.brokerClosed(), 1);
 });
 
+test('automatic restoration closes credentials and restores only its owned lease once', async () => {
+  const f = fixture({ codex: async request => {
+    if (request.operation === 'restore') {
+      assert.equal(f.brokerClosed(), 1); assert.equal(f.forwards[0].forward.stopped, true);
+      return { restored: ['model_provider'], preserved: ['model'] };
+    }
+    return { socketPath: '/tmp/prepared/credentials.sock' };
+  } });
+  await f.sidebar.enable(f.tunnel, 'model');
+  const result = await f.sidebar.restore(f.tunnel);
+  assert.deepEqual(result.preserved, ['model']);
+  assert.deepEqual(f.calls.at(-1).request, { operation: 'restore', owner: f.sidebar.owner });
+  assert.equal(f.calls.at(-1).options.signal.aborted, false);
+  await f.sidebar.restore(f.tunnel);
+  assert.equal(f.calls.filter(call => call.request.operation === 'restore').length, 1);
+});
+
+test('automatic restoration retries a busy account lock after an interrupted write', async () => {
+  let attempts = 0;
+  const f = fixture({ codex: async request => {
+    if (request.operation === 'restore' && ++attempts === 1) {
+      const error = new Error('account lock busy'); error.code = 'LEASE_BUSY'; throw error;
+    }
+    return { socketPath: '/tmp/prepared/credentials.sock' };
+  } });
+  await f.sidebar.enable(f.tunnel, 'model');
+  await f.sidebar.restore(f.tunnel);
+  assert.equal(attempts, 2); assert.equal(f.sidebar.applied, false);
+});
+
 test('failed forwarding cleans a preparation but an interrupted apply retains recovery metadata', async () => {
   const first = fixture({ forward: async () => { throw new Error('forward denied'); } });
   await assert.rejects(first.sidebar.enable(first.tunnel, 'model'), /forward denied/);
@@ -141,7 +173,7 @@ test('failed forwarding cleans a preparation but an interrupted apply retains re
     return { socketPath: '/tmp/prepared/credentials.sock' };
   } });
   await assert.rejects(second.sidebar.enable(second.tunnel, 'model'), /write outcome unknown/);
-  assert.deepEqual(second.calls.map(call => call.request.operation), ['prepare', 'apply']);
+  assert.deepEqual(second.calls.map(call => call.request.operation), ['prepare', 'verify', 'apply']);
   assert.equal(second.brokerClosed(), 1); assert.ok(second.forwards[0].forward.stopped);
 });
 
@@ -151,13 +183,28 @@ test('reconnect keeps the broker and restores only the owned socket forwarding',
   f.session.ready = false;
   const next = { ...f.tunnel }; f.session.tunnel = next;
   await f.sidebar.reconnect(next);
-  assert.deepEqual(f.calls.map(call => call.request.operation), ['prepare', 'apply', 'rebind']);
-  assert.equal(f.calls.at(-1).request.socketPath, '/tmp/mpb-ide-test/credentials.sock');
+  assert.deepEqual(f.calls.map(call => call.request.operation), ['prepare', 'verify', 'apply', 'rebind', 'verify']);
+  assert.equal(f.calls.find(call => call.request.operation === 'rebind').request.socketPath, '/tmp/mpb-ide-test/credentials.sock');
   assert.ok(f.forwards[0].forward.stopped); assert.equal(f.forwards.length, 2);
   assert.equal(f.brokerClosed(), 0); assert.equal(f.available(), false);
   f.session.ready = true; assert.equal(f.available(), true);
   f.forwards[0].forward.emit('closed'); assert.equal(f.unavailable(), 0);
   f.forwards[1].forward.emit('closed'); assert.equal(f.unavailable(), 1); assert.equal(f.available(), false);
+});
+
+test('reconnect rebuilds a vanished credential directory with the selected model', async t => {
+  const f = fixture({ codex: async request => {
+    if (request.operation === 'rebind') throw Object.assign(new Error('reboot'), { code: 'SOCKET_MISSING' });
+    return { socketPath: '/tmp/mpb-ide-test/credentials.sock', version: 'fixture' };
+  } });
+  t.after(() => f.sidebar.close());
+  await f.sidebar.enable(f.tunnel, 'vendor/model');
+  await f.sidebar.reconnect(f.tunnel);
+  assert.deepEqual(f.calls.map(call => call.request.operation), [
+    'prepare', 'verify', 'apply', 'rebind', 'restore', 'prepare', 'verify', 'apply'
+  ]);
+  assert.equal(f.calls.at(-1).request.model, 'vendor/model');
+  assert.equal(f.calls[5].request.recoverUnavailable, true);
 });
 
 test('reconnect rejects a changed credential path before opening another forward', async t => {

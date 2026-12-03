@@ -2,7 +2,7 @@
   "name": "magpie-remote-bridge",
   "displayName": "Magpie Remote Bridge",
   "description": "%extension.description%",
-  "version": "0.3.2",
+  "version": "0.3.8",
   "publisher": "wkoa",
   "license": "MIT",
   "author": "wkoa",
@@ -61,42 +61,42 @@
       {
         "command": "magpieBridge.connect",
         "title": "%command.connect%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.disconnect",
         "title": "%command.disconnect%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.changeHost",
         "title": "%command.changeHost%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.terminal",
         "title": "%command.terminal%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.claude",
         "title": "%command.claude%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.codex",
         "title": "%command.codex%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.codexSidebar",
         "title": "%command.codexSidebar%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.restoreCodex",
         "title": "%command.restoreCodex%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.model",
@@ -109,7 +109,7 @@
       {
         "command": "magpieBridge.copyConnection",
         "title": "%command.copyConnection%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.key",
@@ -122,7 +122,7 @@
       {
         "command": "magpieBridge.menu",
         "title": "%command.menu%",
-        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted && workspaceFolderCount != 0"
+        "enablement": "remoteName == ssh-remote && isWorkspaceTrusted"
       },
       {
         "command": "magpieBridge.settings",

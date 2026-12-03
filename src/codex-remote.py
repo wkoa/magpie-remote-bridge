@@ -9,8 +9,10 @@ import re
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -19,6 +21,7 @@ STATE_NAME = ".magpie-remote-bridge.json"
 OWNER_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
 MAX_OUTPUT = 2 * 1024 * 1024
 RPC_TIMEOUT = 12
+WATCHDOG_SOURCE = None
 
 
 class AdapterError(Exception):
@@ -191,8 +194,9 @@ def executable(path):
 
 
 def discover_binary(home):
-    architecture = {"aarch64": "aarch64", "arm64": "aarch64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
-    if not architecture:
+    architectures = {"aarch64": ("aarch64",), "arm64": ("aarch64",),
+                     "x86_64": ("x86_64", "x64"), "amd64": ("x86_64", "x64")}.get(platform.machine().lower())
+    if not architectures:
         fail("UNSUPPORTED_PLATFORM", "This remote CPU architecture is not supported.")
     candidates = []
     for server in (".vscode-server", ".vscode-server-insiders"):
@@ -225,10 +229,14 @@ def discover_binary(home):
                     manifest = json.loads(handle.read(MAX_OUTPUT + 1))
                 if manifest.get("name", "").lower() != "chatgpt" or manifest.get("publisher", "").lower() != "openai":
                     continue
-                binary = os.path.join(folder, "bin", "linux-" + architecture, "codex")
-                if executable(binary) and not any(os.path.islink(p) for p in (
-                        os.path.join(folder, "bin"), os.path.dirname(binary))):
-                    candidates.append((folder not in preferred, binary))
+                for architecture in architectures:
+                    binary = os.path.join(folder, "bin", "linux-" + architecture, "codex")
+                    try:
+                        if executable(binary) and not any(os.path.islink(p) for p in (
+                                os.path.join(folder, "bin"), os.path.dirname(binary))):
+                            candidates.append((folder not in preferred, binary))
+                    except OSError:
+                        continue
             except (OSError, ValueError, AttributeError):
                 continue
     if not candidates:
@@ -248,7 +256,8 @@ def provider_config(port, socket_path, curl):
 
 class Adapter:
     # Direct dependency injection is reserved for local tests; main never uses request paths.
-    def __init__(self, home=None, binary=None, rpc_factory=Rpc, codex_home=None):
+    def __init__(self, home=None, binary=None, rpc_factory=Rpc, codex_home=None,
+                 watchdog_source=None, watchdog_policy=None):
         self.home = os.path.abspath(home or os.path.expanduser("~"))
         self.codex_home = os.path.abspath(codex_home or os.environ.get("CODEX_HOME") or os.path.join(self.home, ".codex"))
         self.binary_override = binary
@@ -256,6 +265,8 @@ class Adapter:
         self.state_path = os.path.join(self.codex_home, STATE_NAME)
         self.directory_fd = None
         self.curl = None
+        self.watchdog_source = watchdog_source
+        self.watchdog_policy = watchdog_policy or {}
 
     def runtime(self):
         if os.name != "posix":
@@ -329,7 +340,7 @@ class Adapter:
     @contextlib.contextmanager
     def locked(self, create=False):
         if create and not os.path.lexists(self.codex_home):
-            os.makedirs(self.codex_home, mode=0o700, exist_ok=False)
+            os.makedirs(self.codex_home, mode=0o700, exist_ok=True)
         if not os.path.lexists(self.codex_home):
             yield False
             return
@@ -472,13 +483,90 @@ class Adapter:
         if not isinstance(result, dict) or result.get("status") != "ok":
             fail("CONFIG_WRITE_FAILED", "Codex did not confirm the configuration write; recovery metadata was retained.")
 
+    def prepare_recovering(self, owner):
+        # Poll outside the lock so the previous owner can finish setup or rebind.
+        unavailable_owner = None
+        grace = self.watchdog_policy.get("grace", 60)
+        interval = self.watchdog_policy.get("interval", 2)
+        deadline = time.monotonic() + grace + 15
+        while True:
+            try:
+                with self.locked(create=True):
+                    state = self.read_state()
+                    if not state or state["owner"] == owner:
+                        return self.prepare_locked(state, owner)
+                    if unavailable_owner and state["owner"] != unavailable_owner:
+                        fail("LEASE_CHANGED", "Another window acquired the remote Codex account during recovery.")
+                    # 'preparing' can only be observed here after the writer lost the lock.
+                    present = False
+                    if "socketPath" in state or state["phase"] in ("prepared", "applied"):
+                        _, present = self.socket_directory(state)
+                    if present and state["phase"] != "restored":
+                        path = state["socketPath"]
+                        if os.path.lexists(path):
+                            info = os.lstat(path)
+                            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                                fail("UNSAFE_SOCKET", "The credential forward must be an owned Unix socket.")
+                            if credential_channel_alive(path):
+                                fail("LEASE_ACTIVE", "Another window has a live Codex credential channel.")
+                        if unavailable_owner is None:
+                            unavailable_owner = state["owner"]
+                            first_failure = time.monotonic()
+                    if not present or state["phase"] == "restored" or time.monotonic() - first_failure >= grace:
+                        self.restore(state)
+                        return self.prepare_locked(None, owner)
+            except AdapterError as error:
+                if error.code != "LEASE_BUSY":
+                    raise
+            if time.monotonic() >= deadline:
+                fail("ACCOUNT_BUSY", "Another operation is still updating the remote Codex account.")
+            time.sleep(interval)
+
+    def prepare_locked(self, state, owner):
+        if state:
+            self.check_owner(state, owner)
+            if state["phase"] != "prepared":
+                fail("RECOVERY_REQUIRED", "This account has recovery metadata; restore it before preparing again.")
+            _, present = self.socket_directory(state)
+            if not present:
+                fail("SOCKET_MISSING", "The credential socket directory is missing; restore and prepare again.")
+            return {key: state[key] for key in ("socketPath", "binary", "version")}
+        binary = self.runtime()
+        version = self.version(binary)
+        self.validate_auth(binary)
+        # Refuse collisions before acquiring a lease or changing user config.
+        with self.rpc_factory(binary, self.codex_home) as rpc:
+            rpc.initialize()
+            config = rpc.call("config/read", {"includeLayers": True})
+            self.user_layer(config)
+            self.ensure_provider_absent(config)
+        state = {"format": 1, "owner": owner, "phase": "preparing", "binary": binary, "version": version}
+        self.write_state(state, exclusive=True)
+        directory = tempfile.mkdtemp(prefix="mpb-ide-")
+        os.chmod(directory, 0o700)
+        info = safe_directory(directory, private=True)
+        state.update(phase="prepared", socketPath=os.path.join(directory, "credentials.sock"),
+                     socketIdentity=[info.st_dev, info.st_ino])
+        self.write_state(state)
+        # Recovery is armed before configuration can be applied, even
+        # when setup is interrupted before its response reaches VS Code.
+        try:
+            self.start_watchdog(state)
+        except BaseException:
+            self.remove_socket(state, remove_directory=True)
+            self.delete_state()
+            raise
+        return {key: state[key] for key in ("socketPath", "binary", "version")}
+
     def dispatch(self, request):
         if not isinstance(request, dict):
             fail("INVALID_REQUEST", "A JSON request object is required.")
         operation = request.get("operation")
-        if operation not in ("inspect", "prepare", "apply", "restore", "cleanup", "rebind"):
+        if operation not in ("inspect", "prepare", "apply", "restore", "cleanup", "rebind", "verify"):
             fail("INVALID_REQUEST", "Unknown remote Codex operation.")
         owner = None if operation in ("inspect", "restore") and request.get("owner") is None else owner_id(request.get("owner"))
+        if operation == "prepare" and request.get("recoverUnavailable") is True:
+            return self.prepare_recovering(owner)
         with self.locked(create=operation == "prepare") as exists:
             state = self.read_state() if exists else None
             if operation == "inspect":
@@ -489,32 +577,7 @@ class Adapter:
                         "prepared": bool(state and state["phase"] in ("preparing", "prepared")),
                         "recoveryRequired": bool(state)}
             if operation == "prepare":
-                if state:
-                    self.check_owner(state, owner)
-                    if state["phase"] != "prepared":
-                        fail("RECOVERY_REQUIRED", "This account has recovery metadata; restore it before preparing again.")
-                    _, present = self.socket_directory(state)
-                    if not present:
-                        fail("SOCKET_MISSING", "The credential socket directory is missing; restore and prepare again.")
-                    return {key: state[key] for key in ("socketPath", "binary", "version")}
-                binary = self.runtime()
-                version = self.version(binary)
-                self.validate_auth(binary)
-                # Refuse collisions before acquiring a lease or changing user config.
-                with self.rpc_factory(binary, self.codex_home) as rpc:
-                    rpc.initialize()
-                    config = rpc.call("config/read", {"includeLayers": True})
-                    self.user_layer(config)
-                    self.ensure_provider_absent(config)
-                state = {"format": 1, "owner": owner, "phase": "preparing", "binary": binary, "version": version}
-                self.write_state(state, exclusive=True)
-                directory = tempfile.mkdtemp(prefix="mpb-ide-")
-                os.chmod(directory, 0o700)
-                info = safe_directory(directory, private=True)
-                state.update(phase="prepared", socketPath=os.path.join(directory, "credentials.sock"),
-                             socketIdentity=[info.st_dev, info.st_ino])
-                self.write_state(state)
-                return {key: state[key] for key in ("socketPath", "binary", "version")}
+                return self.prepare_locked(state, owner)
             if state is None:
                 if operation == "restore":
                     return {"restored": [], "preserved": [], "active": False}
@@ -530,6 +593,13 @@ class Adapter:
                     self.remove_socket(state, remove_directory=True)
                 self.delete_state()
                 return {"cleaned": True, "retained": False}
+            if operation == "verify":
+                _, present = self.socket_directory(state)
+                if not present:
+                    fail("SOCKET_MISSING", "The credential socket directory is missing.")
+                if not credential_channel_alive(state["socketPath"]):
+                    fail("CHANNEL_DOWN", "The remote credential channel failed its health check.")
+                return {"reachable": True}
             if operation == "rebind":
                 if state["phase"] not in ("prepared", "applied") or request.get("socketPath") != state.get("socketPath"):
                     fail("INVALID_REQUEST", "The credential socket does not match the prepared session.")
@@ -576,6 +646,36 @@ class Adapter:
             self.batch_write(rpc, list(applied.items()), path, version)
         return {"applied": True, "model": model, "provider": PROVIDER}
 
+    def start_watchdog(self, state):
+        source = self.watchdog_source
+        if source is None:
+            with open(__file__, "r", encoding="utf-8") as handle:
+                source = handle.read()
+        settings = {"home": self.home, "codex_home": self.codex_home, "binary": self.binary_override}
+        encoded = base64.b64encode(json.dumps(settings).encode()).decode("ascii")
+        policy = base64.b64encode(json.dumps(self.watchdog_policy).encode()).decode("ascii")
+        script = (source + '\nprint("READY", flush=True)\n'
+                  + 'watch(Adapter(**json.loads(base64.b64decode("' + encoded + '"))), '
+                  + repr(state["owner"]) + ', **json.loads(base64.b64decode("' + policy + '")))\n')
+        process = subprocess.Popen([sys.executable, "-I", "-"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   cwd=self.home, start_new_session=True, close_fds=True)
+        try:
+            process.stdin.write(script.encode("utf-8"))
+            process.stdin.close()
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                if not selector.select(5) or os.read(process.stdout.fileno(), 64) != b"READY\n":
+                    fail("WATCHDOG_FAILED", "Remote automatic recovery could not be started; Codex configuration was not changed.")
+        except BaseException:
+            process.kill()
+            process.wait(timeout=2)
+            raise
+        finally:
+            process.stdout.close()
+            if not process.stdin.closed:
+                process.stdin.close()
+
     def restore(self, state):
         restored, preserved = [], []
         if state["phase"] == "applied":
@@ -616,9 +716,54 @@ class Adapter:
         os.fsync(self.directory_fd)
 
 
+def credential_channel_alive(path):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(3)
+            connection.connect(path)
+            connection.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            line = b""
+            while b"\n" not in line and len(line) < 512:
+                chunk = connection.recv(512 - len(line))
+                if not chunk:
+                    return False
+                line += chunk
+            return line.split(b"\r\n", 1)[0].split(b" ")[1:2] == [b"204"]
+    except OSError:
+        return False
+
+
+def watch(adapter, owner, interval=2, grace=60, max_failures=12):
+    """Restore only this lease after a sustained loss of its private channel."""
+    last_seen, failures = time.monotonic(), 0
+    while True:
+        try:
+            with adapter.locked() as exists:
+                state = adapter.read_state() if exists else None
+                if not state or state["owner"].lower() != owner:
+                    return
+                adapter.socket_directory(state)
+                path = state["socketPath"]
+            if credential_channel_alive(path):
+                last_seen = time.monotonic()
+                failures = 0
+            elif time.monotonic() - last_seen >= grace:
+                adapter.dispatch({"operation": "restore", "owner": owner})
+                return
+        except (AdapterError, OSError) as error:
+            if isinstance(error, AdapterError) and error.code == "LEASE_BUSY":
+                time.sleep(interval)
+                continue
+            failures += 1
+            if failures >= max_failures:
+                # Preserve recovery metadata for the explicit restore command.
+                return
+        time.sleep(interval)
+
+
 def main(request):
     try:
-        result = Adapter().dispatch(request)
+        result = Adapter(watchdog_source=WATCHDOG_SOURCE).dispatch(request)
         response = dict(result, ok=True)
     except AdapterError as error:
         response = {"ok": False, "code": error.code, "message": error.message}

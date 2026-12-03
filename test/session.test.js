@@ -23,6 +23,7 @@ function fixture(overrides = {}) {
     clock,
     readConfig: () => config,
     resolveTarget: overrides.resolveTarget || (async () => ({ host: 'user@host', sshPort: 2222 })),
+    hostKeys: overrides.hostKeys,
     getGatewayKey: overrides.getGatewayKey || (async () => 'local-key'),
     getModels: overrides.getModels || (async () => ['vendor/model']),
     startProxy: overrides.startProxy || (async () => {
@@ -50,6 +51,32 @@ test('concurrent connect calls share one setup and capture target port', async t
   assert.equal(f.tunnels.length, 1);
   assert.equal(f.tunnels[0].options.sshPort, 2222);
   assert.deepEqual(f.states, ['choosing', 'checking', 'connecting', 'probing', 'connected']);
+});
+
+test('a new connection retries once with its confirmed host key and never re-verifies on reconnect', async t => {
+  let verifies = 0;
+  const knownHostsFile = '/private/known_hosts';
+  const rejection = () => Object.assign(new Error('Host key verification failed.'), { code: 'SSH_HOST_KEY_REJECTED' });
+  const f = fixture({
+    hostKeys: {
+      prepare: async () => undefined,
+      verify: async () => { verifies++; return knownHostsFile; }
+    },
+    start: async tunnel => { if (!tunnel.options.knownHostsFile || f.tunnels.length > 2) throw rejection(); }
+  });
+  t.after(() => f.session.dispose());
+  const session = await f.session.connect();
+  assert.equal(session.ready, true);
+  assert.equal(f.tunnels.length, 2);
+  assert.equal(f.tunnels[0].stopped, true);
+  assert.equal(f.tunnels[1].options.knownHostsFile, knownHostsFile);
+  f.tunnels[1].emit('closed', 'offline');
+  await flush();
+  await f.clock.advance(1000);
+  assert.equal(f.session.state, 'failed');
+  assert.equal(verifies, 1);
+  assert.equal(f.failures[0].error.code, 'SSH_HOST_KEY_REJECTED');
+  assert.equal(f.clock.timers.size, 0);
 });
 
 test('commands during reconnect retain token and wait for the same recovery', async t => {
@@ -173,6 +200,49 @@ test('cleanup continues when one resource throws', async () => {
   f.session.disconnect();
   assert.equal(f.proxies[0].closed, true);
   assert.equal(f.auths[0].closed, true);
+});
+
+test('disconnect restores the sidebar before stopping SSH and serializes a fresh connection', async t => {
+  const f = fixture(); t.after(() => f.session.dispose());
+  const original = await f.session.connect();
+  let finish;
+  original.codexIde = {
+    close() { this.closed = true; },
+    async restore(tunnel) {
+      assert.equal(tunnel, f.tunnels[0]);
+      assert.equal(tunnel.stopped, undefined);
+      await new Promise(resolve => { finish = resolve; });
+    }
+  };
+  const closing = f.session.disconnect();
+  assert.equal(f.session.disconnect(), closing);
+  assert.equal(f.session.state, 'disconnecting');
+  const fresh = f.session.connect(); await flush();
+  assert.equal(f.tunnels.length, 1); assert.equal(f.proxies[0].closed, undefined);
+  finish(); await closing;
+  assert.equal(f.tunnels[0].stopped, true); assert.equal(f.proxies[0].closed, true);
+  assert.notEqual(await fresh, original); assert.equal(f.tunnels.length, 2);
+});
+
+test('failed automatic restoration still revokes resources and reports recovery failure', async () => {
+  const f = fixture(); const original = await f.session.connect();
+  const failures = [];
+  f.session.on('restoreFailure', error => failures.push(error));
+  original.codexIde = { close() {}, async restore() { throw new Error('config conflict'); } };
+  await f.session.disconnect();
+  assert.equal(f.session.state, 'disconnected'); assert.equal(f.session.current, undefined);
+  assert.equal(f.tunnels[0].stopped, true); assert.equal(f.proxies[0].closed, true);
+  assert.equal(failures[0].message, 'config conflict');
+});
+
+test('disposing waits for sidebar restoration and never starts a replacement connection', async () => {
+  const f = fixture(); const original = await f.session.connect();
+  let finish;
+  original.codexIde = { close() {}, restore: () => new Promise(resolve => { finish = resolve; }) };
+  const disposed = f.session.dispose(); await flush();
+  assert.equal(f.tunnels[0].stopped, undefined); assert.equal(await f.session.connect(), undefined);
+  finish(); await disposed;
+  assert.equal(f.tunnels[0].stopped, true); assert.equal(f.session.listenerCount('state'), 0);
 });
 
 test('invalid settings at connection loss report a failure instead of throwing from an event', async () => {

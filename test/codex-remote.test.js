@@ -32,6 +32,8 @@ codex_home=os.path.join(home,'.codex')
 os.environ['CODEX_HOME']=codex_home
 os.environ.pop('MAGPIE_CODEX_FIXTURE_MODE',None)
 a=Adapter(home=home,binary=fixture,codex_home=codex_home)
+# Most adapter checks isolate config RPC; dedicated tests below run real watchers.
+a.start_watchdog=lambda state: None
 def invoke(operation,**fields):
     return a.dispatch(dict(operation=operation,owner=owner,**fields))
 def expect(code,func):
@@ -87,6 +89,65 @@ assert invoke('cleanup')=={'cleaned':True,'retained':False}
 assert not os.path.exists(a.state_path) and not os.path.exists(os.path.dirname(p['socketPath']))
 `);
 
+check('Codex reconnect recovers a pre-upgrade applied lease after remote reboot', `
+write_config({'model':'original','model_providers':{},'custom':'keep'})
+p=prepare()
+with forward(p):apply(p)
+old=state()
+old.pop('bootId',None)
+with a.locked():a.write_state(old)
+shutil.rmtree(os.path.dirname(p['socketPath']))
+replacement=a.dispatch({'operation':'prepare','owner':other,'recoverUnavailable':True})
+assert state()['owner']==other and replacement['socketPath']!=p['socketPath']
+assert read_config()=={'model':'original','model_providers':{},'custom':'keep'}
+with forward(replacement):
+    a.dispatch({'operation':'apply','owner':other,'model':'next','remotePort':13425,'socketPath':replacement['socketPath']})
+a.dispatch({'operation':'restore','owner':other})
+assert read_config()['model']=='original'
+`);
+
+check('Codex preparation waits out a dead socket but leaves a recovered owner in place', `
+import threading
+a.watchdog_policy={'interval':0.02,'grace':0.15}
+p=prepare()
+sock=forward(p)
+apply(p)
+candidate={'operation':'prepare','owner':other,'recoverUnavailable':True}
+# Bring the old channel back during the grace period.
+def resume():
+    time.sleep(0.06)
+    sock.listen(1)
+    with sock.accept()[0] as conn:
+        conn.recv(1024)
+        conn.sendall(b'HTTP/1.1 204 No Content\\r\\n\\r\\n')
+resumer=threading.Thread(target=resume,daemon=True);resumer.start()
+expect('LEASE_ACTIVE',lambda:a.dispatch(candidate))
+resumer.join(2)
+assert state()['owner']==owner and read_config()['model_provider']==PROVIDER
+sock.close()
+started=time.monotonic()
+a.dispatch(candidate)
+assert time.monotonic()-started>=0.15
+assert state()['owner']==other and PROVIDER not in read_config().get('model_providers',{})
+a.dispatch({'operation':'cleanup','owner':other})
+`);
+
+check('Codex recovering prepare retries a short account lock without changing other settings', `
+import fcntl,threading
+write_config({'model':'untouched'})
+a.watchdog_policy={'interval':0.01,'grace':0.2}
+fd=os.open(codex_home,os.O_RDONLY)
+fcntl.flock(fd,fcntl.LOCK_EX)
+unlock=threading.Timer(0.06,lambda:os.close(fd))
+unlock.start()
+try:
+    replacement=a.dispatch({'operation':'prepare','owner':other,'recoverUnavailable':True})
+    assert os.path.isdir(os.path.dirname(replacement['socketPath']))
+    assert read_config()=={'model':'untouched'}
+    a.dispatch({'operation':'cleanup','owner':other})
+finally:unlock.join()
+`);
+
 check('Codex apply writes only the managed provider and restore uses raw user layer values', `
 original={'model':'old-model','model_provider':'old-provider','model_providers':{'personal':{'api_key':'SECRET_VALUE'}},'other':'keep'}
 write_config(original)
@@ -139,6 +200,81 @@ assert result['restored']==['model_provider']
 config=read_config()
 assert config['model']=='user-new' and config['model_provider']=='before-provider'
 assert config['model_providers'][PROVIDER]['name']=='User renamed'
+`);
+
+check('Codex detached watchdog retains a live lease then restores after channel loss and preserves user edits', `
+import socketserver,threading
+a=Adapter(home=home,binary=fixture,codex_home=codex_home,watchdog_policy={'interval':0.02,'grace':0.2})
+original={'model':'before','model_provider':'before-provider','unrelated':'keep','model_providers':{}}
+write_config(original)
+p=prepare()
+requests=[]
+class Health(socketserver.BaseRequestHandler):
+    def handle(self):
+        request=self.request.recv(4096);requests.append(request)
+        self.request.sendall(b'HTTP/1.1 204 No Content\\r\\nConnection: close\\r\\n\\r\\n')
+server=socketserver.ThreadingUnixStreamServer(p['socketPath'],Health)
+thread=threading.Thread(target=lambda:server.serve_forever(poll_interval=0.01),daemon=True);thread.start()
+try:
+    apply(p)
+    time.sleep(0.35)
+    assert read_config()['model_provider']==PROVIDER and os.path.exists(a.state_path)
+    assert requests and all(request.startswith(b'GET /health ') for request in requests)
+    config=read_config();config['model']='user-edited';write_config(config)
+finally:
+    server.shutdown();server.server_close();thread.join()
+deadline=time.monotonic()+5
+while os.path.exists(a.state_path) and time.monotonic()<deadline:time.sleep(0.02)
+assert not os.path.exists(a.state_path)
+assert read_config()==dict(original,model='user-edited'),read_config()
+assert not os.path.exists(os.path.dirname(p['socketPath']))
+`);
+
+check('Codex watchdog failure prevents provider writes', `
+original={'model':'before','model_provider':'before-provider'}
+write_config(original)
+def unavailable(state):module['fail']('WATCHDOG_FAILED','watchdog unavailable')
+a.start_watchdog=unavailable
+expect('WATCHDOG_FAILED',prepare)
+assert read_config()==original and not os.path.exists(a.state_path)
+`);
+
+check('Codex watchdog survives its setup process exiting without disconnect cleanup', `
+import textwrap
+original={'model':'before','model_provider':'before-provider','model_providers':{}}
+write_config(original)
+settings={'home':home,'binary':fixture,'codex_home':codex_home,'watchdog_policy':{'interval':0.02,'grace':0.4}}
+encoded=module['base64'].b64encode(json.dumps(settings).encode()).decode()
+source=textwrap.dedent('''
+import base64,json,os,runpy,socket
+m=runpy.run_path(${JSON.stringify(adapter)})
+a=m['Adapter'](**json.loads(base64.b64decode('''+repr(encoded)+''')))
+owner='a'*32
+p=a.dispatch({'operation':'prepare','owner':owner})
+sock=socket.socket(socket.AF_UNIX);sock.bind(p['socketPath'])
+a.dispatch({'operation':'apply','owner':owner,'model':'vendor/model','remotePort':13425,'socketPath':p['socketPath']})
+os._exit(0)
+''')
+# Compile explicitly: newer Python -c can dedent implicitly, masking the failure
+# on the older Python versions used by Linux runners.
+compile(source,'<watchdog-setup>','exec')
+parent=subprocess.run([sys.executable,'-I','-c',source],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+assert parent.returncode==0,parent.stderr
+deadline=time.monotonic()+5
+while os.path.exists(a.state_path) and time.monotonic()<deadline:time.sleep(0.02)
+assert not os.path.exists(a.state_path)
+assert read_config()==original,read_config()
+`);
+
+check('Codex expired watchdog cannot restore a replacement window lease', `
+p=prepare()
+with forward(p):apply(p)
+s=state();s['owner']=other
+with a.locked():a.write_state(s)
+module['watch'](a,owner,interval=0.01,grace=0)
+assert state()['owner']==other and read_config()['model_provider']==PROVIDER
+a.dispatch({'operation':'restore','owner':other})
+assert not os.path.exists(a.state_path)
 `);
 
 check('Codex explicit ownerless recovery survives window reload and cannot be claimed by another owner', `
@@ -275,6 +411,22 @@ assert module['discover_binary'](home)==new
 os.unlink(new)
 install('openai.chatgpt-impostor','someone-else')
 expect('CODEX_NOT_FOUND',lambda:module['discover_binary'](home))
+`);
+
+check('Codex discovers both official Linux x86_64 directory layouts and retains executable guards', `
+module['platform'].machine=lambda: 'x86_64'
+root=os.path.join(home,'.vscode-server','extensions');os.makedirs(root)
+folder=os.path.join(root,'openai.chatgpt-26');os.makedirs(os.path.join(folder,'bin'))
+with open(os.path.join(folder,'package.json'),'w') as f:json.dump({'name':'chatgpt','publisher':'OpenAI'},f)
+for arch in ('x86_64','x64'):
+    directory=os.path.join(folder,'bin','linux-'+arch);os.makedirs(directory)
+    binary=os.path.join(directory,'codex');shutil.copyfile(fixture,binary);os.chmod(binary,0o700)
+    assert module['discover_binary'](home)==binary
+    os.chmod(binary,0o720)
+    expect('CODEX_NOT_FOUND',lambda:module['discover_binary'](home))
+    os.unlink(binary);os.symlink(fixture,binary)
+    expect('CODEX_NOT_FOUND',lambda:module['discover_binary'](home))
+    os.unlink(binary)
 `);
 
 check('Codex main emits exactly one sanitized JSON line and ignores request binary/home injection', `

@@ -7,6 +7,7 @@ const { startAuth } = require('./auth');
 const { localClaudeModels, terminalEnv, codexCommand, cliCommand } = require('./agents');
 const { readConfig, getGatewayKey, CONNECTION_KEYS } = require('./config');
 const { createHostPicker } = require('./host-picker');
+const { createHostKeyTrust } = require('./host-keys');
 const { createLogger } = require('./log');
 const { withCancellation } = require('./ui');
 const { abortable } = require('./cancellation');
@@ -16,6 +17,8 @@ const INSTALL_URLS = Object.freeze({
   codex: 'https://github.com/openai/codex',
   claude: 'https://code.claude.com/docs/en/setup'
 });
+
+let shutdown;
 
 /** Wires the VS Code UI to the independently testable bridge lifecycle. */
 function activate(context, dependencies = {}) {
@@ -30,6 +33,14 @@ function activate(context, dependencies = {}) {
   const cfg = () => readConfig(vscode.workspace);
   const key = () => getGatewayKey(context.secrets);
   const hosts = createHostPicker({ vscode, context, log, t, readFile: dependencies.readFile });
+  const hostKeys = dependencies.hostKeys || createHostKeyTrust(context.globalState,
+    (target, fingerprint, changed, signal) => withCancellation(vscode, signal, token => vscode.window.showInputBox({
+      title: changed ? t('SSH host key changed · {0}', target) : t('Verify SSH host key · {0}', target),
+      prompt: t('SSH presented {0}. On the device console, run ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub and enter the fingerprint if it matches.', fingerprint),
+      placeHolder: 'SHA256:…',
+      ignoreFocusOut: true,
+      validateInput: value => value.trim() === fingerprint ? undefined : t('Enter the matching SHA256 fingerprint from the device console.')
+    }, token)));
   let progressOperation;
   let disposed = false;
   let latestState = { state: 'disconnected' };
@@ -38,6 +49,7 @@ function activate(context, dependencies = {}) {
   const bridge = new BridgeSession({
     readConfig: () => ({ ...cfg(), authority: hosts.authority() }),
     resolveTarget: hosts.resolveTarget,
+    hostKeys,
     getGatewayKey: key,
     getModels: dependencies.getModels || getModels,
     startProxy: dependencies.startProxy || startProxy,
@@ -55,6 +67,8 @@ function activate(context, dependencies = {}) {
     clock: dependencies.clock,
     reconnect: dependencies.reconnect
   });
+  const dispose = () => { disposed = true; return bridge.dispose(); };
+  shutdown = dispose;
 
   function stateLabel(event) {
     switch (event.state) {
@@ -64,6 +78,7 @@ function activate(context, dependencies = {}) {
       case 'probing': return t('Verifying remote access');
       case 'connected': return t('Connected');
       case 'reconnecting': return t('Reconnecting {0}/{1}', event.attempt, event.maxAttempts);
+      case 'disconnecting': return t('Restoring Codex configuration');
       case 'failed': return t('Connection failed');
       default: return t('Disconnected');
     }
@@ -71,11 +86,12 @@ function activate(context, dependencies = {}) {
 
   function render(event = latestState) {
     latestState = event;
-    const supported = vscode.env.remoteName === 'ssh-remote' && Boolean(vscode.workspace.workspaceFolders?.length);
+    const supported = vscode.env.remoteName === 'ssh-remote';
+    const needsFolder = supported && !vscode.workspace.workspaceFolders?.length;
     if (supported) status.show(); else status.hide();
-    const busy = ['choosing', 'checking', 'connecting', 'probing', 'reconnecting'].includes(event.state);
-    status.text = `${busy ? '$(sync~spin)' : '$(plug)'} Magpie: ${stateLabel(event)}`;
-    status.tooltip = event.session?.config?.host
+    const busy = ['choosing', 'checking', 'connecting', 'probing', 'reconnecting', 'disconnecting'].includes(event.state);
+    status.text = `${busy ? '$(sync~spin)' : '$(plug)'} Magpie: ${needsFolder ? t('Open Remote Folder') : stateLabel(event)}`;
+    status.tooltip = needsFolder ? t('Open a remote folder to connect Magpie in this SSH window.') : event.session?.config?.host
       ? t('SSH: {0}\nRemote API: http://127.0.0.1:{1}\nClick for bridge actions', event.session.config.host, event.session.config.remotePort)
       : t('Use your local Magpie gateway in this Remote-SSH workspace. Click for actions.');
     status.backgroundColor = event.state === 'failed' ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
@@ -86,6 +102,9 @@ function activate(context, dependencies = {}) {
   bridge.on('disconnected', () => {
     for (const terminal of terminals) terminal.dispose();
     terminals.clear();
+  });
+  bridge.on('restoreFailure', () => {
+    if (!disposed) void vscode.window.showWarningMessage(t('Could not confirm automatic Codex restoration. Remote recovery will retry after disconnect. If needed, run Restore Codex Configuration when the server is reachable.'));
   });
 
   async function connect() {
@@ -117,12 +136,19 @@ function activate(context, dependencies = {}) {
 
   function hint(error, stage) {
     if (error.code === 'ENOENT') return t('OpenSSH could not be started. Check the SSH executable setting.');
+    if (error.code === 'SSH_HOST_KEY_REJECTED') {
+      return t('SSH could not verify the host key. Verify the device fingerprint and update the trusted key for this SSH target, then retry.');
+    }
     if (/remote port forwarding failed|cannot listen to port/i.test(error.message)) {
       return t('The remote port is unavailable. Choose another remote port or check SSH forwarding permissions.');
     }
     if (stage === 'codexSidebar') {
+      if (error.code === 'CODEX_NOT_FOUND') return t('Install the official Codex extension (openai.chatgpt) on the SSH host, then retry. The Magpie tunnel is connected.');
       if (error.code === 'UNSUPPORTED_CLIENT') return t('Codex sidebar bridging currently requires a macOS or Linux client. The Codex CLI launcher remains available.');
       if (error.code === 'PROVIDER_EXISTS') return t('The reserved magpie_vscode_bridge provider already exists outside the current bridge. Rename or remove that conflicting provider in your remote Codex config before enabling.');
+      if (['LEASE_ACTIVE', 'LEASE_CHANGED'].includes(error.code)) return t('Another window has the Codex sidebar bridge for this account. Use that window or disconnect its bridge first.');
+      if (['LEASE_BUSY', 'ACCOUNT_BUSY'].includes(error.code)) return t('Another operation is updating the remote Codex account. Retry in a moment.');
+      if (error.code === 'CHANNEL_DOWN') return t('The remote Codex credential channel could not be verified. Retry Connect Codex Sidebar.');
       if (/LEASE|ACTIVE|BUSY|RECOVERY/.test(error.code || '')) return t('This remote account already has a Codex sidebar bridge or a recovery record. Restore its configuration before enabling another window.');
       if (/UNSUPPORTED|COMPAT|AUTH/.test(error.code || '')) return t('The remote Codex extension does not support command-based provider authentication. Update the official Codex extension on the SSH host.');
       if (error.code === 'CUSTOM_CODEX_CLI') return t('Codex uses a custom CLI executable. Clear that override before enabling sidebar bridging.');
@@ -151,7 +177,7 @@ function activate(context, dependencies = {}) {
     const logs = t('Show Logs');
     const restore = t('Restore Codex Configuration');
     let selected;
-    try { selected = await vscode.window.showErrorMessage(hint(error, stage), retry, ...(stage === 'codexSidebar' ? [restore] : [settings, change]), logs); }
+    try { selected = await vscode.window.showErrorMessage(hint(error, stage), retry, ...(stage === 'codexSidebar' ? (['LEASE_ACTIVE', 'LEASE_CHANGED', 'ACCOUNT_BUSY', 'LEASE_BUSY'].includes(error.code) ? [] : [restore]) : [settings, change]), logs); }
     finally { shownErrors.delete(error); }
     if (disposed) return;
     if (selected === retry) await run(retryCommand);
@@ -259,10 +285,27 @@ function activate(context, dependencies = {}) {
   let restorePending;
   const sidebarUnavailable = () => {
     if (disposed) return;
-    log.warn('Codex sidebar credentials are unavailable; restore its configuration or reconnect.');
-    void vscode.window.showWarningMessage(t('The Codex sidebar credential channel is unavailable. The terminal bridge remains connected. Restore Codex Configuration before enabling the sidebar again.'));
+    log.warn('Codex sidebar credentials are unavailable; retry Connect Codex Sidebar.');
+    void vscode.window.showWarningMessage(t('The Codex sidebar credential channel is unavailable. The terminal bridge remains connected. Run Connect Codex Sidebar to repair it.'));
   };
   bridge.on('sidebarFailure', sidebarUnavailable);
+
+  async function refreshSidebar(session, tunnel, sidebar) {
+    await vscode.commands.executeCommand('chatgpt.openSidebar');
+    if (!activeSession(session, tunnel) || sidebar.closed) return false;
+    // Opening an existing view retains its pre-bridge authentication screen.
+    // Reload only Webviews: reloading the window would revoke this bridge.
+    try {
+      await vscode.commands.executeCommand('workbench.action.webview.reloadWebviewAction');
+    } catch {
+      if (activeSession(session, tunnel) && !sidebar.closed) {
+        log.warn('Codex sidebar Webview refresh failed; bridge configuration remains active.');
+        await vscode.window.showWarningMessage(t('Codex sidebar bridging is configured, but its view could not refresh. Run Developer: Reload Webviews if it still asks you to sign in. Keep this Magpie window connected.'));
+      }
+      return false;
+    }
+    return activeSession(session, tunnel) && !sidebar.closed;
+  }
 
   function enableSidebar() {
     if (sidebarPending) return sidebarPending;
@@ -278,7 +321,20 @@ function activate(context, dependencies = {}) {
       if (!session?.ready || bridge.current !== session) return;
       const tunnel = session.tunnel;
       if (session.codexIde && !session.codexIde.closed) {
-        await vscode.commands.executeCommand('chatgpt.openSidebar'); return;
+        const sidebar = session.codexIde;
+        try {
+          await sidebar.verify(tunnel);
+        } catch (error) {
+          if (!['CHANNEL_DOWN', 'SOCKET_MISSING', 'NOT_PREPARED'].includes(error.code)) throw error;
+          try { await sidebar.reconnect(tunnel); }
+          catch (repairError) {
+            // A failed re-apply may have left only a preparation. Retry from prepare.
+            await sidebar.close();
+            throw repairError;
+          }
+        }
+        if (activeSession(session, tunnel) && !sidebar.closed) await refreshSidebar(session, tunnel, sidebar);
+        return;
       }
       if (!cfg().model && !(await chooseModel(true))) return;
       if (!activeSession(session, tunnel)) return;
@@ -295,7 +351,7 @@ function activate(context, dependencies = {}) {
       });
       if (!activeSession(session, tunnel) || sidebar.closed) return;
       log.info(`Codex sidebar provider configured; bundled CLI ${sidebar.version}.`);
-      await vscode.commands.executeCommand('chatgpt.openSidebar');
+      if (!(await refreshSidebar(session, tunnel, sidebar))) return;
       await vscode.window.showInformationMessage(t('Codex sidebar bridging is configured. Start a new Codex chat. The provider applies to new Codex sessions for this remote account; existing chats keep their provider. Keep this Magpie window connected.'));
     })().catch(error => { error.bridgeStage ||= 'codexSidebar'; throw error; })
       .finally(() => { sidebarPending = undefined; });
@@ -327,6 +383,7 @@ function activate(context, dependencies = {}) {
           finally { cancellation.dispose(); }
         });
         if (!activeSession(session, tunnel)) return;
+        session.codexIde = undefined;
         await vscode.window.showInformationMessage(t('Codex configuration restored. Preserved {0} fields changed outside Magpie. Start a new Codex chat to use the restored provider.', result.preserved?.length || 0));
       } finally { session.controller.signal.removeEventListener('abort', abort); }
     })().catch(error => { error.bridgeStage ||= 'codexSidebar'; throw error; })
@@ -367,7 +424,7 @@ function activate(context, dependencies = {}) {
     }
     if (value) await context.secrets.store('gatewayKey', value);
     else await context.secrets.delete('gatewayKey');
-    bridge.disconnect();
+    await bridge.disconnect();
     await vscode.window.showInformationMessage(t('Gateway key updated. Connect again to use it.'));
   }
 
@@ -406,7 +463,7 @@ function activate(context, dependencies = {}) {
     gettingStarted: () => vscode.commands.executeCommand('workbench.action.openWalkthrough', 'wkoa.magpie-remote-bridge#magpieBridge.setup', false),
     changeHost: async () => {
       const id = hosts.authority();
-      bridge.disconnect();
+      await bridge.disconnect();
       await hosts.forget(id);
       return connect();
     },
@@ -423,7 +480,17 @@ function activate(context, dependencies = {}) {
   };
 
   async function run(name) {
-    try { return await commands[name](); } catch (error) { await showFailure(error, error.bridgeStage, name); }
+    try {
+      if (vscode.env.remoteName === 'ssh-remote' && vscode.workspace.isTrusted &&
+          !vscode.workspace.workspaceFolders?.length &&
+          ['connect', 'menu', 'terminal', 'claude', 'codex', 'codexSidebar', 'restoreCodex', 'changeHost', 'copyConnection'].includes(name)) {
+        const open = t('Open Remote Folder');
+        const selected = await vscode.window.showInformationMessage(t('Open a remote folder to connect Magpie in this SSH window.'), open);
+        if (selected === open && !disposed) await vscode.commands.executeCommand('vscode.openFolder');
+        return;
+      }
+      return await commands[name]();
+    } catch (error) { await showFailure(error, error.bridgeStage, name); }
   }
   for (const name of Object.keys(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(`magpieBridge.${name}`, () => run(name)));
@@ -436,7 +503,7 @@ function activate(context, dependencies = {}) {
       const reconnect = t('Reconnect');
       const selected = await vscode.window.showInformationMessage(t('Bridge connection settings changed. Reconnect to apply them.'), reconnect);
       if (selected === reconnect && !disposed && bridge.current === expectedSession && expectedSession.ready) {
-        bridge.disconnect();
+        await bridge.disconnect();
         await run('connect');
       }
     }),
@@ -446,7 +513,7 @@ function activate(context, dependencies = {}) {
       } catch { bridge.disconnect(); }
       render();
     }),
-    { dispose() { disposed = true; bridge.dispose(); } }
+    { dispose }
   );
   render();
 
@@ -461,4 +528,6 @@ function activate(context, dependencies = {}) {
   } catch { /* Auto-connect only runs in an already configured trusted SSH folder. */ }
 }
 
-module.exports = { activate };
+function deactivate() { return shutdown?.(); }
+
+module.exports = { activate, deactivate };

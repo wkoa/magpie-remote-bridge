@@ -5,6 +5,7 @@ const { EventEmitter, getEventListeners, once } = require('node:events');
 const { spawn } = require('node:child_process');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const { PassThrough } = require('node:stream');
+const path = require('node:path');
 const { Tunnel, sshArgs, validateHost } = require('../src/tunnel');
 
 const options = { host: 'my-server', remotePort: 13425, localPort: 42123 };
@@ -47,6 +48,17 @@ test('reports forwarding failure rather than marking the tunnel connected', asyn
     setImmediate(() => { p.stderr.write('remote port forwarding failed'); p.emit('close', 255); }); return p;
   });
   await assert.rejects(tunnel.start(), /forwarding failed/);
+});
+test('reports a strict host key rejection and passes a private known-hosts path intact', async () => {
+  const p = child();
+  const knownHostsFile = path.resolve('private directory', 'known_hosts');
+  const tunnel = new Tunnel({ ...options, knownHostsFile }, (_, args) => {
+    assert.ok(args.includes('StrictHostKeyChecking=yes'));
+    assert.ok(args.includes('UserKnownHostsFile="' + knownHostsFile.replaceAll('\\', '\\\\') + '"'));
+    setImmediate(() => { p.stderr.write('Host key verification failed.\r\n'); p.emit('close', 255); });
+    return p;
+  });
+  await assert.rejects(tunnel.start(), { code: 'SSH_HOST_KEY_REJECTED' });
 });
 test('remote probe sends session token in stdin only, checks HTTP response', async () => {
   const p = child(); let input = ''; let commandArgs;
