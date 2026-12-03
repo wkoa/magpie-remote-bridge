@@ -40,6 +40,44 @@ test('all contributed command IDs have an implementation', t => {
   assert.deepEqual([...f.commands.keys()].sort(), manifest.contributes.commands.map(command => command.command).sort());
 });
 
+test('empty SSH windows keep Magpie visible and guide connection commands to the remote folder picker', async t => {
+  for (const workspaceFolders of [undefined, []]) {
+    for (const name of ['menu', 'connect', 'terminal', 'claude', 'codex', 'codexSidebar', 'restoreCodex', 'changeHost', 'copyConnection']) {
+      const f = fixture({ workspaceFolders, infoAction: actions => actions[0], values: { autoConnect: true } });
+      t.after(f.dispose);
+      assert.equal(f.status.visible, true);
+      assert.match(f.status.text, /Open Remote Folder/);
+      await f.run(name);
+      assert.ok(f.executions.some(args => args[0] === 'vscode.openFolder'));
+      assert.equal(f.tunnels.length, 0);
+      assert.equal(f.proxies.length, 0);
+      assert.deepEqual(f.errors, []);
+    }
+  }
+});
+
+test('dismissing the remote folder prompt leaves the window and connection unchanged', async t => {
+  const f = fixture({ workspaceFolders: [] }); t.after(f.dispose);
+  await f.run('menu');
+  assert.equal(f.executions.some(args => args[0] === 'vscode.openFolder'), false);
+  assert.equal(f.tunnels.length, 0);
+  f.vscode.workspace.workspaceFolders = [{ uri: { scheme: 'vscode-remote', authority: 'ssh-remote+my-server', path: '/remote/project' } }];
+  f.listeners.folders();
+  assert.match(f.status.text, /Disconnected/);
+  await f.run('connect');
+  assert.equal(f.tunnels.length, 1);
+});
+
+test('local windows hide Magpie and untrusted empty SSH windows cannot open connection prompts', async t => {
+  const local = fixture({ remoteName: undefined, workspaceFolders: [] }); t.after(local.dispose);
+  assert.equal(local.status.visible, false);
+  const untrusted = fixture({ trusted: false, workspaceFolders: [] }); t.after(untrusted.dispose);
+  await untrusted.run('connect');
+  assert.equal(untrusted.tunnels.length, 0);
+  assert.equal(untrusted.executions.some(args => args[0] === 'vscode.openFolder'), false);
+  assert.equal(untrusted.errors.length, 1);
+});
+
 test('disconnect during SSH startup cannot resurrect a session', async t => {
   let release;
   const hold = new Promise(resolve => { release = resolve; });

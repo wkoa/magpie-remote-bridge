@@ -77,7 +77,23 @@ class BridgeSession extends EventEmitter {
     this.deps.log?.protect(session.proxy.token);
     session.stage = 'auth';
     this._own(session, 'auth', await this.deps.startAuth(challenge => this.deps.promptPassword(challenge, session.config, signal)));
-    await this._establish(session, false);
+    const hostKeys = this.deps.hostKeys;
+    if (hostKeys) {
+      session.config.knownHostsFile = await hostKeys.prepare(session.config, session.auth, signal);
+      this._guard(session);
+    }
+    try {
+      await this._establish(session, false);
+    } catch (error) {
+      if (!hostKeys || error.code !== 'SSH_HOST_KEY_REJECTED') throw error;
+      this._guard(session);
+      session.tunnel.stop();
+      const knownHostsFile = await hostKeys.verify(session.config, session.auth, signal);
+      this._guard(session);
+      if (!knownHostsFile) throw error;
+      session.config.knownHostsFile = knownHostsFile;
+      await this._establish(session, false);
+    }
     this._guard(session);
     return session;
   }
@@ -166,6 +182,7 @@ class BridgeSession extends EventEmitter {
         } catch (error) {
           if (!this._active(session) || isCancelled(error)) return;
           session.tunnel.stop();
+          if (error.code === 'SSH_HOST_KEY_REJECTED') throw error;
           this.deps.log?.warn(error.message);
         }
       }

@@ -95,11 +95,11 @@ test('sidebar enables through a private forward and writes only non-secret provi
   const a = f.sidebar.enable(f.tunnel, 'vendor/model');
   assert.equal(f.sidebar.enable(f.tunnel, 'vendor/model'), a);
   assert.deepEqual(await a, { version: 'test-codex' });
-  assert.deepEqual(f.calls.map(call => call.request.operation), ['prepare', 'apply']);
+  assert.deepEqual(f.calls.map(call => call.request.operation), ['prepare', 'verify', 'apply']);
   assert.ok(!JSON.stringify(f.calls).includes('private-capability'));
-  assert.equal(f.calls[1].request.remotePort, 13425);
-  assert.equal(f.calls[1].request.model, 'vendor/model');
-  assert.match(f.calls[1].request.owner, /^[a-f0-9]{32}$/);
+  assert.equal(f.calls[2].request.remotePort, 13425);
+  assert.equal(f.calls[2].request.model, 'vendor/model');
+  assert.match(f.calls[2].request.owner, /^[a-f0-9]{32}$/);
   assert.equal(f.forwards[0].remote, '/tmp/mpb-ide-test/credentials.sock');
   assert.equal(f.available(), true);
   f.session.ready = false; assert.equal(f.available(), false);
@@ -173,7 +173,7 @@ test('failed forwarding cleans a preparation but an interrupted apply retains re
     return { socketPath: '/tmp/prepared/credentials.sock' };
   } });
   await assert.rejects(second.sidebar.enable(second.tunnel, 'model'), /write outcome unknown/);
-  assert.deepEqual(second.calls.map(call => call.request.operation), ['prepare', 'apply']);
+  assert.deepEqual(second.calls.map(call => call.request.operation), ['prepare', 'verify', 'apply']);
   assert.equal(second.brokerClosed(), 1); assert.ok(second.forwards[0].forward.stopped);
 });
 
@@ -183,13 +183,28 @@ test('reconnect keeps the broker and restores only the owned socket forwarding',
   f.session.ready = false;
   const next = { ...f.tunnel }; f.session.tunnel = next;
   await f.sidebar.reconnect(next);
-  assert.deepEqual(f.calls.map(call => call.request.operation), ['prepare', 'apply', 'rebind']);
-  assert.equal(f.calls.at(-1).request.socketPath, '/tmp/mpb-ide-test/credentials.sock');
+  assert.deepEqual(f.calls.map(call => call.request.operation), ['prepare', 'verify', 'apply', 'rebind', 'verify']);
+  assert.equal(f.calls.find(call => call.request.operation === 'rebind').request.socketPath, '/tmp/mpb-ide-test/credentials.sock');
   assert.ok(f.forwards[0].forward.stopped); assert.equal(f.forwards.length, 2);
   assert.equal(f.brokerClosed(), 0); assert.equal(f.available(), false);
   f.session.ready = true; assert.equal(f.available(), true);
   f.forwards[0].forward.emit('closed'); assert.equal(f.unavailable(), 0);
   f.forwards[1].forward.emit('closed'); assert.equal(f.unavailable(), 1); assert.equal(f.available(), false);
+});
+
+test('reconnect rebuilds a vanished credential directory with the selected model', async t => {
+  const f = fixture({ codex: async request => {
+    if (request.operation === 'rebind') throw Object.assign(new Error('reboot'), { code: 'SOCKET_MISSING' });
+    return { socketPath: '/tmp/mpb-ide-test/credentials.sock', version: 'fixture' };
+  } });
+  t.after(() => f.sidebar.close());
+  await f.sidebar.enable(f.tunnel, 'vendor/model');
+  await f.sidebar.reconnect(f.tunnel);
+  assert.deepEqual(f.calls.map(call => call.request.operation), [
+    'prepare', 'verify', 'apply', 'rebind', 'restore', 'prepare', 'verify', 'apply'
+  ]);
+  assert.equal(f.calls.at(-1).request.model, 'vendor/model');
+  assert.equal(f.calls[5].request.recoverUnavailable, true);
 });
 
 test('reconnect rejects a changed credential path before opening another forward', async t => {

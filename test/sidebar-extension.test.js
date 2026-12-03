@@ -16,6 +16,81 @@ test('sidebar command opens the official UI, shares setup, and revokes on discon
   assert.deepEqual(f.tunnels[0].codexCalls, [{ operation: 'restore', owner: f.sidebars[0].owner }]);
 });
 
+test('sidebar refreshes cached login after applying config and on repeat connection without replacing the lease', async t => {
+  let configured = false;
+  const f = fixture({
+    sidebarEnable: async () => { configured = true; },
+    executeCommand: async command => {
+      if (command === 'workbench.action.webview.reloadWebviewAction') assert.equal(configured, true);
+    }
+  });
+  t.after(f.dispose);
+  await Promise.all([f.run('codexSidebar'), f.run('codexSidebar')]);
+  await f.run('codexSidebar');
+  assert.deepEqual(f.executions.map(args => args[0]).filter(command => command !== 'setContext'), [
+    'chatgpt.openSidebar', 'workbench.action.webview.reloadWebviewAction',
+    'chatgpt.openSidebar', 'workbench.action.webview.reloadWebviewAction'
+  ]);
+  assert.equal(f.sidebars.length, 1);
+  assert.equal(f.tunnels.length, 1);
+  assert.equal(f.sidebars[0].closed, undefined);
+});
+
+test('repeated connection repairs a dead sidebar channel before reopening its view', async t => {
+  let repaired = false;
+  const f = fixture({
+    sidebarVerify: async () => { throw Object.assign(new Error('offline'), { code: 'CHANNEL_DOWN' }); },
+    sidebarReconnect: async () => { repaired = true; }
+  });
+  t.after(f.dispose);
+  await f.run('codexSidebar');
+  await f.run('codexSidebar');
+  assert.equal(repaired, true);
+  assert.equal(f.sidebars.length, 1);
+  assert.equal(f.executions.filter(args => args[0] === 'chatgpt.openSidebar').length, 2);
+  assert.deepEqual(f.errors, []);
+});
+
+test('failed manual repair retries with a fresh sidebar and never opens the failed view', async t => {
+  const f = fixture({
+    sidebarVerify: async () => { throw Object.assign(new Error('offline'), { code: 'NOT_PREPARED' }); },
+    sidebarReconnect: async () => { throw new Error('preparation interrupted'); }
+  });
+  t.after(f.dispose);
+  await f.run('codexSidebar');
+  await f.run('codexSidebar');
+  assert.equal(f.sidebars[0].closed, true);
+  assert.equal(f.executions.filter(args => args[0] === 'chatgpt.openSidebar').length, 1);
+  await f.run('codexSidebar');
+  assert.equal(f.sidebars.length, 2);
+  assert.equal(f.executions.filter(args => args[0] === 'chatgpt.openSidebar').length, 2);
+});
+
+test('failed Webview refresh preserves the bridge and offers manual recovery', async t => {
+  const f = fixture({ executeCommand: async command => {
+    if (command === 'workbench.action.webview.reloadWebviewAction') throw new Error('command unavailable');
+  } });
+  t.after(f.dispose);
+  await f.run('codexSidebar');
+  assert.equal(f.sidebars[0].applied, true);
+  assert.equal(f.sidebars[0].closed, undefined);
+  assert.equal(f.proxies[0].closed, undefined);
+  assert.equal(f.tunnels[0].stopped, undefined);
+  assert.ok(f.warnings.some(text => text.includes('Developer: Reload Webviews')));
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.infos.length, 0);
+});
+
+test('disconnect while opening sidebar prevents stale Webview refresh and success notice', async t => {
+  const hold = deferred();
+  const f = fixture({ executeCommand: command => command === 'chatgpt.openSidebar' ? hold.promise : undefined });
+  t.after(f.dispose);
+  const pending = f.run('codexSidebar'); await flush();
+  await f.run('disconnect'); hold.resolve(); await pending;
+  assert.equal(f.executions.some(args => args[0] === 'workbench.action.webview.reloadWebviewAction'), false);
+  assert.equal(f.infos.length, 0);
+});
+
 test('automatic restore failure warns while completing disconnect', async t => {
   const f = fixture({ codex: async () => { throw new Error('restore unavailable'); } }); t.after(f.dispose);
   await f.run('codexSidebar'); await f.run('disconnect');

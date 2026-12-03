@@ -29,7 +29,17 @@ function validateHost(host) {
   if (!ipv6 && (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(hostname) || parts.at(-1) !== hostname)) invalid();
   return host;
 }
-function sshArgs({ host, sshPort, remotePort, localPort, configFile, auth, interactive = true }, marker) {
+function sshConfigArgs({ configFile, sshPort }) {
+  const args = [];
+  if (configFile) args.push('-F', configFile);
+  if (sshPort !== undefined) {
+    if (!Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) throw new Error('Invalid SSH port');
+    args.push('-p', String(sshPort));
+  }
+  return args;
+}
+
+function sshArgs({ host, sshPort, remotePort, localPort, configFile, knownHostsFile, auth, interactive = true }, marker) {
   validateHost(host);
   for (const port of [remotePort, localPort]) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid forwarding port');
@@ -40,12 +50,15 @@ function sshArgs({ host, sshPort, remotePort, localPort, configFile, auth, inter
     '-o', `ControlPath=${auth?.controlPath || 'none'}`, '-o', 'ControlPersist=no',
     '-o', 'RemoteCommand=none', '-o', 'RequestTTY=no', '-o', 'SessionType=default',
     '-o', 'StrictHostKeyChecking=yes'];
-  if (configFile) args.push('-F', configFile);
-  if (sshPort !== undefined) {
-    if (!Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) throw new Error('Invalid SSH port');
-    args.push('-p', String(sshPort));
+  if (knownHostsFile) {
+    if (!path.isAbsolute(knownHostsFile) || /[\x00-\x1f\x7f]|\$\{/.test(knownHostsFile)) {
+      throw new Error('Invalid private SSH known hosts path');
+    }
+    const quoted = knownHostsFile.replace(/[\\"]/g, '\\$&').replaceAll('%', '%%');
+    args.push('-o', `UserKnownHostsFile="${quoted}"`, '-o', 'GlobalKnownHostsFile=none',
+      '-o', 'KnownHostsCommand=none', '-o', 'VerifyHostKeyDNS=no', '-o', 'UpdateHostKeys=no');
   }
-  args.push('-R', `127.0.0.1:${remotePort}:127.0.0.1:${localPort}`, host,
+  args.push(...sshConfigArgs({ configFile, sshPort }), '-R', `127.0.0.1:${remotePort}:127.0.0.1:${localPort}`, host,
     `printf '%s\\n' '${marker}'; cat`);
   return args;
 }
@@ -95,16 +108,16 @@ class Tunnel extends EventEmitter {
   }
   async codex(request, { signal } = {}) {
     if (signal?.aborted) throw abortError();
-    if (!['inspect', 'prepare', 'apply', 'restore', 'cleanup', 'rebind'].includes(request?.operation)) throw new Error('Invalid Codex bridge operation');
+    if (!['inspect', 'prepare', 'apply', 'restore', 'cleanup', 'rebind', 'verify'].includes(request?.operation)) throw new Error('Invalid Codex bridge operation');
     for (const key of Object.keys(request)) {
-      if (!['operation', 'owner', 'model', 'remotePort', 'socketPath'].includes(key)) throw new Error('Invalid Codex bridge parameter');
+      if (!['operation', 'owner', 'model', 'remotePort', 'socketPath', 'recoverUnavailable'].includes(key)) throw new Error('Invalid Codex bridge parameter');
     }
     const source = await (codexHelper ||= fs.readFile(path.join(__dirname, 'codex-remote.py'), 'utf8'));
     const data = Buffer.from(JSON.stringify(request)).toString('base64');
     const args = sshArgs({ ...this.options, interactive: false }, 'unused');
     args.splice(args.indexOf('-R'));
     args.push(this.options.host, 'python3 -I -');
-    return this.run(args, { signal, master: this.child, timeoutMs: 60000,
+    return this.run(args, { signal, master: this.child, timeoutMs: request.recoverUnavailable ? 150000 : 60000,
       timeoutMessage: 'Codex sidebar configuration timed out', maxOutputBytes: 32768, safeErrors: true,
       input: `${source}\nWATCHDOG_SOURCE = base64.b64decode("${Buffer.from(source).toString('base64')}").decode('utf-8')\nmain(json.loads(base64.b64decode("${data}")))\n`,
       parseOutput: body => {
@@ -187,7 +200,11 @@ class Tunnel extends EventEmitter {
           const wasCurrent = this.child === child;
           if (wasCurrent) this.child = undefined;
           const message = `SSH 已退出 (${code}): ${errorText.trim() || '连接已关闭'}`;
-          if (!settled) finish(new Error(message));
+          if (!settled) {
+            const error = new Error(message);
+            if (code === 255 && /^Host key verification failed\./m.test(errorText)) error.code = 'SSH_HOST_KEY_REJECTED';
+            finish(error);
+          }
           if (wasCurrent) {
             for (const pending of [...this.pending]) if (!pending.main) pending.cancel(new Error(message));
             this.emit('closed', message);
@@ -245,4 +262,4 @@ class Tunnel extends EventEmitter {
     });
   }
 }
-module.exports = { Tunnel, sshArgs, validateHost };
+module.exports = { Tunnel, sshArgs, sshConfigArgs, validateHost };

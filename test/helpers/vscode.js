@@ -35,14 +35,17 @@ function fixture(options = {}) {
     env: { openExternal: async uri => { external.push(uri); return true; }, remoteName: Object.hasOwn(options, 'remoteName') ? options.remoteName : 'ssh-remote', clipboard: { writeText: async text => clipboard.push(text) } },
     workspace: {
       isTrusted: options.trusted ?? true,
-      workspaceFolders: [{ uri: { scheme: 'vscode-remote', authority: options.authority || 'ssh-remote+my-server', path: '/remote/project' } }],
+      workspaceFolders: Object.hasOwn(options, 'workspaceFolders') ? options.workspaceFolders : [{ uri: { scheme: 'vscode-remote', authority: options.authority || 'ssh-remote+my-server', path: '/remote/project' } }],
       getConfiguration: () => ({ get: (key, fallback) => values[key] === undefined ? fallback : values[key], update: async (key, value) => { values[key] = value; } }),
       onDidChangeConfiguration: fn => { listeners.configuration = fn; return disposable; },
       onDidChangeWorkspaceFolders: fn => { listeners.folders = fn; return disposable; }
     },
     commands: {
       registerCommand(name, fn) { commands.set(name, fn); return disposable; },
-      executeCommand: async (...args) => executions.push(args)
+      executeCommand: async (...args) => {
+        executions.push(args);
+        return options.executeCommand?.(...args);
+      }
     },
     extensions: { getExtension: () => options.legacy ? {} : undefined },
     window: {
@@ -86,6 +89,7 @@ function fixture(options = {}) {
       if (options.sidebarEnable) await options.sidebarEnable(this, tunnel, model);
       this.applied = true;
     }
+    async verify(tunnel) { if (options.sidebarVerify) await options.sidebarVerify(this, tunnel); }
     async reconnect(tunnel) { if (options.sidebarReconnect) await options.sidebarReconnect(this, tunnel); }
     async close() { this.closed = true; }
     async restore(tunnel) {

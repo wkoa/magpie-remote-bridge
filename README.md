@@ -35,7 +35,7 @@ Use your local Magpie AI gateway from a VS Code Remote-SSH workspace. Keep provi
 
 1. 本机启动 Magpie，确保网关运行在 `127.0.0.1:3425`。
 2. 在本机 VS Code 搜索 `@id:wkoa.magpie-remote-bridge` 并安装；也可选择 **Install from VSIX… / 从 VSIX 安装…**，安装下载的 `magpie-remote-bridge-<版本>.vsix`。扩展应安装在本机；它通过 `extensionKind: ["ui"]` 明确运行在本机。
-3. 使用 VS Code **Remote-SSH** 打开远端项目文件夹。
+3. 使用 VS Code **Remote-SSH** 打开远端项目文件夹。如果只连接 SSH、尚未打开文件夹，状态栏会显示 **Magpie: 打开远端文件夹**；点击后按提示选择远端目录，再连接网关。
 4. 命令面板执行 **Magpie: 连接本机网关到远端**。首次选择与当前工作区对应的 SSH Host，首项会从当前工作区解析，保留用户名及显式 SSH 端口。每个远端 authority 的选择会在本机记住。
 5. 执行 **Magpie: 在远端启动 Claude Code** 或 **Magpie: 在远端启动 Codex CLI**。终端工作目录就是远端项目，文件操作和命令执行发生在远端。
 
@@ -54,7 +54,7 @@ Claude Code 会读取本机 `~/.claude/settings.json` 中指向当前 Magpie 网
 
 ## Codex 官方 VS Code 侧边栏（v0.3）
 
-在 SSH 主机安装官方 `openai.chatgpt` 扩展后，执行 **Magpie: 连接 Codex 侧边栏（当前远端账户）**，选择模型并新建 Codex 对话。该入口配置侧边栏内置 app-server 使用 Magpie，无需从预配置终端启动。终端中的环境变量不会自动注入侧边栏。
+在 SSH 主机安装官方 `openai.chatgpt` 扩展后，执行 **Magpie: 连接 Codex 侧边栏（当前远端账户）**，选择模型并新建 Codex 对话。该入口配置侧边栏内置 app-server 使用 Magpie，无需从预配置终端启动。终端中的环境变量不会自动注入侧边栏。配置完成后会自动重新加载当前窗口的 Web 视图，清除桥接前缓存的登录页面；重复执行连接侧边栏命令也会刷新界面，并复用现有桥接。若仍提示登录，执行 **开发人员: 重新加载 Web 视图（Developer: Reload Webviews）**。请保持 Magpie 窗口连接。
 
 - 本机支持 macOS/Linux，远端支持 Linux x64/ARM64，需 Python 3、curl、支持 Unix socket 反向转发的 OpenSSH/sshd，以及支持 `model_providers.<id>.auth.command` 的官方 Codex 内置版本。启用时会执行严格兼容检查；本机 Windows 暂不支持侧边栏凭据通道，CLI 功能继续可用。
 - 使用官方配置 RPC，只修改远端 `CODEX_HOME/config.toml` 中的模型、默认 provider 和专用的 `magpie_vscode_bridge`。默认 `CODEX_HOME` 为 `~/.codex`；远端 extension host 与 SSH 登录环境必须使用同一目录。不修改第三方扩展文件或 `chatgpt.cliExecutable`；已有自定义 CLI 覆盖时会拒绝启用。
@@ -62,12 +62,12 @@ Claude Code 会读取本机 `~/.claude/settings.json` 中指向当前 Magpie 网
 - provider 只保存地址与凭据命令。Codex 通过权限受限的 Unix socket 获取本次临时令牌，socket 经 SSH 转发到本机；令牌不写入配置、脚本、恢复记录或命令参数，不开放无认证 TCP 代理。
 - 手动断开时先自动恢复侧边栏接入前的 Codex 配置，再关闭 SSH 和代理。更换 Host、更新网关密钥、应用连接设置及正常停用扩展也使用此流程；窗口重载会尽力等待恢复完成。
 - 远端在配置前启动独立恢复守护进程。窗口被强制关闭、网络中断或重连耗尽时，凭据通道持续失联约 60 秒后自动恢复；短暂断线后重连成功则继续使用桥接。守护进程只检查私有 socket 的无凭据健康接口，不读取或保存令牌，不会接管新窗口的租约。
-- 恢复失败会保留恢复记录；守护进程继续有限重试。必要时仍可执行 **Magpie: 恢复 Codex 原配置（当前远端账户）** 手动恢复。旧版本已遗留的配置也需使用此命令恢复一次。
+- 恢复失败会保留恢复记录；守护进程继续有限重试。必要时仍可执行 **Magpie: 恢复 Codex 原配置（当前远端账户）** 手动恢复。连接侧边栏时，插件会自动恢复旧版本留下的失效桥接记录。远端重启导致凭据目录消失时立即恢复；目录仍在时，插件给原窗口 60 秒重连。若检测到仍可用的凭据通道，会提示使用原窗口。再次执行连接命令也会检查并修复当前窗口的凭据转发。
 - 恢复通过配置版本检查，只还原仍与插件写入值相同的字段，保留用户后续修改。非敏感恢复记录保存在远端 `CODEX_HOME/.magpie-remote-bridge.json`（0600）；网络中断后仍可恢复。恢复后新建 Codex 对话使用原 provider。
 
-**验证边界：** 已在本机官方内置 app-server 验证配置 RPC、凭据命令认证、新对话 provider 选择及本机模拟 SSE 往返；远端真实侧边栏界面与真实模型请求仍待验收。CLI 的既有验收不能替代侧边栏验收，详见 [验证记录](docs/VALIDATION.md)。
+**验证记录**　已在 Linux 远端重启后，从 macOS 的 VS Code Remote-SSH 窗口恢复侧边栏桥接，并在新对话收到真实模型回复。自动化测试另覆盖旧版本遗留记录、短暂断线恢复和多个窗口同时连接。详见[验证记录](docs/VALIDATION.md)。
 
-**Codex sidebar (English):** Install the official `openai.chatgpt` extension on the SSH host, run **Magpie: Connect Codex Sidebar (Remote Account)**, and start a new chat. This updates the remote account's Codex provider through its official config RPC. A command obtains the session capability through a private SSH-forwarded Unix socket; credentials are never written to config or command arguments. The remote host needs Python 3, curl and a bundled Codex version with command-based provider auth. macOS/Linux clients and Linux x64/ARM64 servers are supported. One window may own the sidebar provider per remote account. Disconnect automatically restores the previous configuration before closing SSH. A detached remote watchdog restores it after about 60 seconds of continuous credential-channel loss, including a forced window close; a brief outage can reconnect within that grace period. Restoration preserves later user edits. If recovery fails or an older version left configuration behind, use **Magpie: Restore Codex Configuration (Remote Account)**. Remote sidebar UI and live model acceptance remain pending.
+**Codex sidebar (English):** Install the official `openai.chatgpt` extension on the SSH host, run **Magpie: Connect Codex Sidebar (Remote Account)**, and start a new chat. This updates the remote account's Codex provider through its official config RPC. A command obtains the session capability through a private SSH-forwarded Unix socket; credentials are never written to config or command arguments. The remote host needs Python 3, curl and a bundled Codex version with command-based provider auth. macOS/Linux clients and Linux x64/ARM64 servers are supported. One window may own the sidebar provider per remote account. Disconnect automatically restores the previous configuration before closing SSH. A detached remote watchdog restores it after about 60 seconds of continuous credential-channel loss, including a forced window close; a brief outage can reconnect within that grace period. Restoration preserves later user edits. If recovery fails or an older version left configuration behind, use **Magpie: Restore Codex Configuration (Remote Account)**. After configuration, the extension reloads this window's Webviews to clear a cached sign-in screen; repeating the sidebar command refreshes the existing bridge. If needed, run **Developer: Reload Webviews**. The input and send button have been verified in a real Remote-SSH window after refresh; live model acceptance remains pending.
 
 ## 其他终端和远端扩展
 
@@ -147,13 +147,16 @@ Claude Code 会读取本机 `~/.claude/settings.json` 中指向当前 Magpie 网
 
 临时 capability 经 VS Code terminal env 或 SSH 标准输入传递，不出现在 SSH / Codex 命令参数或连接日志中。用户主动复制接入信息时它会进入本机剪贴板。该令牌仍允许消耗模型额度；远端管理员及同账户进程能读取终端进程环境，应只连接可信服务器。
 
-SSH 密码通过 OpenSSH ASKPASS 与本机随机令牌保护的回环 IPC 传递；输入框收到的密码直接返回 SSH，不缓存、不保存。临时目录权限为 0700，只包含启动脚本与 SSH control socket，断开后清理。重连若需要认证会重新提示。
+SSH 密码通过 OpenSSH ASKPASS 与本机随机令牌保护的回环 IPC 传递。输入框收到的密码直接返回 SSH，不缓存、不保存。权限为 0700 的临时目录保存启动脚本、SSH control socket 和本次连接使用的公钥副本，断开后清理。重连若需要认证会重新提示。
+
+macOS/Linux 上，如果直连 IP 的 SSH 配置将用户和系统 `known_hosts` 都设为 `/dev/null` 或 `none`，Magpie 可单独记录经过核对的 ED25519 主机公钥。首次连接或同一 IP 换机后，在设备控制台运行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`，将一致的 `SHA256:…` 指纹输入 Magpie。后续桥接仍使用严格校验。自动重连遇到新指纹会停止，请手动重新连接并核对。常规 SSH 信任配置、代理跳转和 Windows 继续使用 OpenSSH 的原有校验流程。
 
 ## 故障排查
 
 - **Could not resolve hostname 7b22…**：旧版误把 Remote-SSH 编码地址当成了主机名，升级到 v0.1.3 后重新连接。若安装的是旧发布者 `local-tools`，按上方迁移步骤替换，避免两个版本同时注册命令。
 - **本机网关不可用**：确认 Magpie 已打开、网关端口正确；执行诊断命令。
-- **Permission denied / Host key verification failed**：先通过 Remote-SSH 确认目标用户与主机指纹；macOS/Linux 在插件的安全输入框完成认证。硬件触摸或特殊企业 MFA 流程仍可能需要额外配置。
+- **Host key verification failed** 请核对设备指纹。实验网配置丢弃 `known_hosts` 时按 Magpie 提示核对。常规配置在 OpenSSH 中更新该目标的受信密钥后重试。
+- **Permission denied** 请确认 SSH 用户和认证方式。macOS/Linux 在插件的安全输入框完成认证。硬件触摸或特殊企业 MFA 流程可能需要额外配置。
 - **remote port forwarding failed**：检查远端 13425 是否占用，以及 sshd 的 `AllowTcpForwarding` / `PermitListen`。
 - **远端检测失败**：确认 Host 与当前 VS Code 工作区相同、远端存在 curl，且 shell 不会在非交互命令前后输出额外内容。
 - **远端 CLI 未安装或未找到**：从提示打开预配置终端和官方安装说明，在远端安装对应 CLI 后重试。Linux ARM64 的 Codex 可直接使用官方原生二进制，无需 npm。若检查失败，查看日志，排查 shell 初始化是否报错、等待输入或输出过多。

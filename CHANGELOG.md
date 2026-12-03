@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.8
+
+- Recover previous sidebar settings and reconnect when a remote reboot removes the credential directory, including accounts last configured by older releases.
+- Give interrupted credential channels 60 seconds to reconnect. Preserve live bridges and recheck the current window’s credential channel before opening the sidebar.
+
+## 0.3.7
+
+- Let macOS and Linux users verify an ED25519 host fingerprint in VS Code when a direct SSH connection discards both known-hosts files. Save the verified public key locally and keep strict checking for later connections.
+- Stop automatic reconnect when OpenSSH rejects the host key. A manual connection can verify a replacement device against its console fingerprint.
+- Identify a missing official remote Codex extension separately from an SSH or gateway failure.
+
+## 0.3.6
+
+- Refresh the Codex Webview after configuring its provider and when reconnecting an already enabled sidebar, clearing a cached sign-in screen without restarting the window or revoking the bridge. If refresh fails, preserve the bridge and explain the manual Webview refresh command.
+
+## 0.3.5
+
+- Keep the Magpie status bar and connection commands available in empty Remote-SSH windows. Explain the remote folder requirement and offer the folder picker instead of hiding the bridge or reporting a generic connection failure.
+
+## 0.3.4
+
+- Discover the official Codex extension's `bin/linux-x86_64/codex` layout as well as the legacy `bin/linux-x64/codex` layout, fixing false `CODEX_NOT_FOUND` errors on Linux x64 hosts while retaining executable safety checks.
+
 ## 0.3.3
 
 - Automatically restore the remote Codex sidebar configuration before disconnecting, changing hosts or shutting down normally, while preserving later user edits.

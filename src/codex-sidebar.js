@@ -40,15 +40,20 @@ class CodexSidebarBridge {
 
   async _enable(tunnel, model) {
     const signal = this.controller.signal;
+    this.model = model;
+    this.check(tunnel);
+    const broker = await this.startBroker(this.session.proxy.token, {
+      available: () => !this.closed && this.available && this.session.ready
+    });
+    if (this.closed) { await broker.close(); throw cancelled(); }
+    this.broker = broker;
+    return this.configure(tunnel, signal);
+  }
+
+  async configure(tunnel, signal) {
     let prepared = false;
     try {
-      this.check(tunnel);
-      const broker = await this.startBroker(this.session.proxy.token, {
-        available: () => !this.closed && this.available && this.session.ready
-      });
-      if (this.closed) { await broker.close(); throw cancelled(); }
-      this.broker = broker;
-      const result = await tunnel.codex({ operation: 'prepare', owner: this.owner }, { signal });
+      const result = await tunnel.codex({ operation: 'prepare', owner: this.owner, recoverUnavailable: true }, { signal });
       prepared = true;
       this.prepared = true;
       this.check(tunnel);
@@ -59,7 +64,7 @@ class CodexSidebarBridge {
       // A failed/aborted write may have reached the server. Keep its recovery record.
       this.applied = true;
       await tunnel.codex({ operation: 'apply', owner: this.owner, socketPath: this.socketPath,
-        model, remotePort: this.session.config.remotePort }, { signal });
+        model: this.model, remotePort: this.session.config.remotePort }, { signal });
       this.check(tunnel);
       return { version: this.version };
     } catch (error) {
@@ -82,6 +87,13 @@ class CodexSidebarBridge {
       this.available = false;
       if (!this.closed && this.session.ready && this.session.tunnel === tunnel) this.unavailable();
     });
+    await this.verify(tunnel);
+  }
+
+  async verify(tunnel) {
+    this.check(tunnel);
+    await tunnel.codex({ operation: 'verify', owner: this.owner }, { signal: this.controller.signal });
+    this.check(tunnel);
   }
 
   async reconnect(tunnel) {
@@ -90,7 +102,22 @@ class CodexSidebarBridge {
     this.available = false;
     this.forwarding?.stop();
     this.forwarding = undefined;
-    const result = await tunnel.codex({ operation: 'rebind', owner: this.owner, socketPath: this.socketPath }, { signal: this.controller.signal });
+    const signal = this.controller.signal;
+    let result;
+    try {
+      result = await tunnel.codex({ operation: 'rebind', owner: this.owner, socketPath: this.socketPath }, { signal });
+    } catch (error) {
+      if (!['SOCKET_MISSING', 'NOT_PREPARED'].includes(error.code)) throw error;
+      // The watchdog may have restored the account, or a reboot removed /tmp.
+      if (error.code === 'SOCKET_MISSING') {
+        await tunnel.codex({ operation: 'restore', owner: this.owner }, { signal });
+      }
+      this.check(tunnel);
+      this.prepared = false;
+      this.applied = false;
+      await this.configure(tunnel, signal);
+      return;
+    }
     this.check(tunnel);
     if (result.socketPath !== this.socketPath) throw new Error('Codex credential socket ownership changed');
     await this.forward(tunnel);

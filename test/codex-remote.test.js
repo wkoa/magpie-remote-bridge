@@ -89,6 +89,65 @@ assert invoke('cleanup')=={'cleaned':True,'retained':False}
 assert not os.path.exists(a.state_path) and not os.path.exists(os.path.dirname(p['socketPath']))
 `);
 
+check('Codex reconnect recovers a pre-upgrade applied lease after remote reboot', `
+write_config({'model':'original','model_providers':{},'custom':'keep'})
+p=prepare()
+with forward(p):apply(p)
+old=state()
+old.pop('bootId',None)
+with a.locked():a.write_state(old)
+shutil.rmtree(os.path.dirname(p['socketPath']))
+replacement=a.dispatch({'operation':'prepare','owner':other,'recoverUnavailable':True})
+assert state()['owner']==other and replacement['socketPath']!=p['socketPath']
+assert read_config()=={'model':'original','model_providers':{},'custom':'keep'}
+with forward(replacement):
+    a.dispatch({'operation':'apply','owner':other,'model':'next','remotePort':13425,'socketPath':replacement['socketPath']})
+a.dispatch({'operation':'restore','owner':other})
+assert read_config()['model']=='original'
+`);
+
+check('Codex preparation waits out a dead socket but leaves a recovered owner in place', `
+import threading
+a.watchdog_policy={'interval':0.02,'grace':0.15}
+p=prepare()
+sock=forward(p)
+apply(p)
+candidate={'operation':'prepare','owner':other,'recoverUnavailable':True}
+# Bring the old channel back during the grace period.
+def resume():
+    time.sleep(0.06)
+    sock.listen(1)
+    with sock.accept()[0] as conn:
+        conn.recv(1024)
+        conn.sendall(b'HTTP/1.1 204 No Content\\r\\n\\r\\n')
+resumer=threading.Thread(target=resume,daemon=True);resumer.start()
+expect('LEASE_ACTIVE',lambda:a.dispatch(candidate))
+resumer.join(2)
+assert state()['owner']==owner and read_config()['model_provider']==PROVIDER
+sock.close()
+started=time.monotonic()
+a.dispatch(candidate)
+assert time.monotonic()-started>=0.15
+assert state()['owner']==other and PROVIDER not in read_config().get('model_providers',{})
+a.dispatch({'operation':'cleanup','owner':other})
+`);
+
+check('Codex recovering prepare retries a short account lock without changing other settings', `
+import fcntl,threading
+write_config({'model':'untouched'})
+a.watchdog_policy={'interval':0.01,'grace':0.2}
+fd=os.open(codex_home,os.O_RDONLY)
+fcntl.flock(fd,fcntl.LOCK_EX)
+unlock=threading.Timer(0.06,lambda:os.close(fd))
+unlock.start()
+try:
+    replacement=a.dispatch({'operation':'prepare','owner':other,'recoverUnavailable':True})
+    assert os.path.isdir(os.path.dirname(replacement['socketPath']))
+    assert read_config()=={'model':'untouched'}
+    a.dispatch({'operation':'cleanup','owner':other})
+finally:unlock.join()
+`);
+
 check('Codex apply writes only the managed provider and restore uses raw user layer values', `
 original={'model':'old-model','model_provider':'old-provider','model_providers':{'personal':{'api_key':'SECRET_VALUE'}},'other':'keep'}
 write_config(original)
@@ -352,6 +411,22 @@ assert module['discover_binary'](home)==new
 os.unlink(new)
 install('openai.chatgpt-impostor','someone-else')
 expect('CODEX_NOT_FOUND',lambda:module['discover_binary'](home))
+`);
+
+check('Codex discovers both official Linux x86_64 directory layouts and retains executable guards', `
+module['platform'].machine=lambda: 'x86_64'
+root=os.path.join(home,'.vscode-server','extensions');os.makedirs(root)
+folder=os.path.join(root,'openai.chatgpt-26');os.makedirs(os.path.join(folder,'bin'))
+with open(os.path.join(folder,'package.json'),'w') as f:json.dump({'name':'chatgpt','publisher':'OpenAI'},f)
+for arch in ('x86_64','x64'):
+    directory=os.path.join(folder,'bin','linux-'+arch);os.makedirs(directory)
+    binary=os.path.join(directory,'codex');shutil.copyfile(fixture,binary);os.chmod(binary,0o700)
+    assert module['discover_binary'](home)==binary
+    os.chmod(binary,0o720)
+    expect('CODEX_NOT_FOUND',lambda:module['discover_binary'](home))
+    os.unlink(binary);os.symlink(fixture,binary)
+    expect('CODEX_NOT_FOUND',lambda:module['discover_binary'](home))
+    os.unlink(binary)
 `);
 
 check('Codex main emits exactly one sanitized JSON line and ignores request binary/home injection', `

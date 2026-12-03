@@ -194,8 +194,9 @@ def executable(path):
 
 
 def discover_binary(home):
-    architecture = {"aarch64": "aarch64", "arm64": "aarch64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
-    if not architecture:
+    architectures = {"aarch64": ("aarch64",), "arm64": ("aarch64",),
+                     "x86_64": ("x86_64", "x64"), "amd64": ("x86_64", "x64")}.get(platform.machine().lower())
+    if not architectures:
         fail("UNSUPPORTED_PLATFORM", "This remote CPU architecture is not supported.")
     candidates = []
     for server in (".vscode-server", ".vscode-server-insiders"):
@@ -228,10 +229,14 @@ def discover_binary(home):
                     manifest = json.loads(handle.read(MAX_OUTPUT + 1))
                 if manifest.get("name", "").lower() != "chatgpt" or manifest.get("publisher", "").lower() != "openai":
                     continue
-                binary = os.path.join(folder, "bin", "linux-" + architecture, "codex")
-                if executable(binary) and not any(os.path.islink(p) for p in (
-                        os.path.join(folder, "bin"), os.path.dirname(binary))):
-                    candidates.append((folder not in preferred, binary))
+                for architecture in architectures:
+                    binary = os.path.join(folder, "bin", "linux-" + architecture, "codex")
+                    try:
+                        if executable(binary) and not any(os.path.islink(p) for p in (
+                                os.path.join(folder, "bin"), os.path.dirname(binary))):
+                            candidates.append((folder not in preferred, binary))
+                    except OSError:
+                        continue
             except (OSError, ValueError, AttributeError):
                 continue
     if not candidates:
@@ -335,7 +340,7 @@ class Adapter:
     @contextlib.contextmanager
     def locked(self, create=False):
         if create and not os.path.lexists(self.codex_home):
-            os.makedirs(self.codex_home, mode=0o700, exist_ok=False)
+            os.makedirs(self.codex_home, mode=0o700, exist_ok=True)
         if not os.path.lexists(self.codex_home):
             yield False
             return
@@ -478,13 +483,90 @@ class Adapter:
         if not isinstance(result, dict) or result.get("status") != "ok":
             fail("CONFIG_WRITE_FAILED", "Codex did not confirm the configuration write; recovery metadata was retained.")
 
+    def prepare_recovering(self, owner):
+        # Poll outside the lock so the previous owner can finish setup or rebind.
+        unavailable_owner = None
+        grace = self.watchdog_policy.get("grace", 60)
+        interval = self.watchdog_policy.get("interval", 2)
+        deadline = time.monotonic() + grace + 15
+        while True:
+            try:
+                with self.locked(create=True):
+                    state = self.read_state()
+                    if not state or state["owner"] == owner:
+                        return self.prepare_locked(state, owner)
+                    if unavailable_owner and state["owner"] != unavailable_owner:
+                        fail("LEASE_CHANGED", "Another window acquired the remote Codex account during recovery.")
+                    # 'preparing' can only be observed here after the writer lost the lock.
+                    present = False
+                    if "socketPath" in state or state["phase"] in ("prepared", "applied"):
+                        _, present = self.socket_directory(state)
+                    if present and state["phase"] != "restored":
+                        path = state["socketPath"]
+                        if os.path.lexists(path):
+                            info = os.lstat(path)
+                            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                                fail("UNSAFE_SOCKET", "The credential forward must be an owned Unix socket.")
+                            if credential_channel_alive(path):
+                                fail("LEASE_ACTIVE", "Another window has a live Codex credential channel.")
+                        if unavailable_owner is None:
+                            unavailable_owner = state["owner"]
+                            first_failure = time.monotonic()
+                    if not present or state["phase"] == "restored" or time.monotonic() - first_failure >= grace:
+                        self.restore(state)
+                        return self.prepare_locked(None, owner)
+            except AdapterError as error:
+                if error.code != "LEASE_BUSY":
+                    raise
+            if time.monotonic() >= deadline:
+                fail("ACCOUNT_BUSY", "Another operation is still updating the remote Codex account.")
+            time.sleep(interval)
+
+    def prepare_locked(self, state, owner):
+        if state:
+            self.check_owner(state, owner)
+            if state["phase"] != "prepared":
+                fail("RECOVERY_REQUIRED", "This account has recovery metadata; restore it before preparing again.")
+            _, present = self.socket_directory(state)
+            if not present:
+                fail("SOCKET_MISSING", "The credential socket directory is missing; restore and prepare again.")
+            return {key: state[key] for key in ("socketPath", "binary", "version")}
+        binary = self.runtime()
+        version = self.version(binary)
+        self.validate_auth(binary)
+        # Refuse collisions before acquiring a lease or changing user config.
+        with self.rpc_factory(binary, self.codex_home) as rpc:
+            rpc.initialize()
+            config = rpc.call("config/read", {"includeLayers": True})
+            self.user_layer(config)
+            self.ensure_provider_absent(config)
+        state = {"format": 1, "owner": owner, "phase": "preparing", "binary": binary, "version": version}
+        self.write_state(state, exclusive=True)
+        directory = tempfile.mkdtemp(prefix="mpb-ide-")
+        os.chmod(directory, 0o700)
+        info = safe_directory(directory, private=True)
+        state.update(phase="prepared", socketPath=os.path.join(directory, "credentials.sock"),
+                     socketIdentity=[info.st_dev, info.st_ino])
+        self.write_state(state)
+        # Recovery is armed before configuration can be applied, even
+        # when setup is interrupted before its response reaches VS Code.
+        try:
+            self.start_watchdog(state)
+        except BaseException:
+            self.remove_socket(state, remove_directory=True)
+            self.delete_state()
+            raise
+        return {key: state[key] for key in ("socketPath", "binary", "version")}
+
     def dispatch(self, request):
         if not isinstance(request, dict):
             fail("INVALID_REQUEST", "A JSON request object is required.")
         operation = request.get("operation")
-        if operation not in ("inspect", "prepare", "apply", "restore", "cleanup", "rebind"):
+        if operation not in ("inspect", "prepare", "apply", "restore", "cleanup", "rebind", "verify"):
             fail("INVALID_REQUEST", "Unknown remote Codex operation.")
         owner = None if operation in ("inspect", "restore") and request.get("owner") is None else owner_id(request.get("owner"))
+        if operation == "prepare" and request.get("recoverUnavailable") is True:
+            return self.prepare_recovering(owner)
         with self.locked(create=operation == "prepare") as exists:
             state = self.read_state() if exists else None
             if operation == "inspect":
@@ -495,40 +577,7 @@ class Adapter:
                         "prepared": bool(state and state["phase"] in ("preparing", "prepared")),
                         "recoveryRequired": bool(state)}
             if operation == "prepare":
-                if state:
-                    self.check_owner(state, owner)
-                    if state["phase"] != "prepared":
-                        fail("RECOVERY_REQUIRED", "This account has recovery metadata; restore it before preparing again.")
-                    _, present = self.socket_directory(state)
-                    if not present:
-                        fail("SOCKET_MISSING", "The credential socket directory is missing; restore and prepare again.")
-                    return {key: state[key] for key in ("socketPath", "binary", "version")}
-                binary = self.runtime()
-                version = self.version(binary)
-                self.validate_auth(binary)
-                # Refuse collisions before acquiring a lease or changing user config.
-                with self.rpc_factory(binary, self.codex_home) as rpc:
-                    rpc.initialize()
-                    config = rpc.call("config/read", {"includeLayers": True})
-                    self.user_layer(config)
-                    self.ensure_provider_absent(config)
-                state = {"format": 1, "owner": owner, "phase": "preparing", "binary": binary, "version": version}
-                self.write_state(state, exclusive=True)
-                directory = tempfile.mkdtemp(prefix="mpb-ide-")
-                os.chmod(directory, 0o700)
-                info = safe_directory(directory, private=True)
-                state.update(phase="prepared", socketPath=os.path.join(directory, "credentials.sock"),
-                             socketIdentity=[info.st_dev, info.st_ino])
-                self.write_state(state)
-                # Recovery is armed before configuration can be applied, even
-                # when setup is interrupted before its response reaches VS Code.
-                try:
-                    self.start_watchdog(state)
-                except BaseException:
-                    self.remove_socket(state, remove_directory=True)
-                    self.delete_state()
-                    raise
-                return {key: state[key] for key in ("socketPath", "binary", "version")}
+                return self.prepare_locked(state, owner)
             if state is None:
                 if operation == "restore":
                     return {"restored": [], "preserved": [], "active": False}
@@ -544,6 +593,13 @@ class Adapter:
                     self.remove_socket(state, remove_directory=True)
                 self.delete_state()
                 return {"cleaned": True, "retained": False}
+            if operation == "verify":
+                _, present = self.socket_directory(state)
+                if not present:
+                    fail("SOCKET_MISSING", "The credential socket directory is missing.")
+                if not credential_channel_alive(state["socketPath"]):
+                    fail("CHANNEL_DOWN", "The remote credential channel failed its health check.")
+                return {"reachable": True}
             if operation == "rebind":
                 if state["phase"] not in ("prepared", "applied") or request.get("socketPath") != state.get("socketPath"):
                     fail("INVALID_REQUEST", "The credential socket does not match the prepared session.")
